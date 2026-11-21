@@ -155,10 +155,17 @@ bool TextPopupActivity::showText(std::string nextTitle, std::string nextText) {
 }
 
 void TextPopupActivity::scrollText(const int direction) {
-  // Clamp, don't reject: the last page is usually shorter than linesPerPage,
-  // so a full step would otherwise jump past it and leave it unreachable.
-  const int maxScroll = std::max(0, static_cast<int>(lines.size()) - linesPerPage);
-  const int next = std::clamp(scrollLine + direction, 0, maxScroll);
+  // Page-aligned navigation: every screen starts at a multiple of
+  // linesPerPage, so screens never overlap. A raw line-clamped step (old
+  // behavior) made the last screen start at lines-linesPerPage, which repeats
+  // part of the previous screen whenever the tail is shorter than a page.
+  // `direction` arrives in LINES (±linesPerPage); normalize to ±1 page before
+  // touching the page index — adding lines to a page index once jumped the
+  // popup straight to its last page (direction was clamped as a page count).
+  const int totalPages = std::max<int>(1, (static_cast<int>(lines.size()) + linesPerPage - 1) / linesPerPage);
+  const int step = direction > 0 ? 1 : (direction < 0 ? -1 : 0);
+  const int page = std::clamp(scrollLine / linesPerPage + step, 0, totalPages - 1);
+  const int next = page * linesPerPage;
   if (next == scrollLine) return;
   scrollLine = next;
   requestUpdate();
@@ -194,9 +201,9 @@ void TextPopupActivity::drawPopupBody() {
   }
 
   if (lines.size() > static_cast<size_t>(linesPerPage)) {
-    // Scroll position indicator, bottom-right inside the frame. Round up: a
-    // clamped scrollLine (short last page) still names the page it shows.
-    const int current = (firstLine + linesPerPage - 1) / linesPerPage + 1;
+    // Scroll position indicator, bottom-right inside the frame. scrollLine is
+    // always page-aligned (see scrollText), so this is exact.
+    const int current = firstLine / linesPerPage + 1;
     const int total = (static_cast<int>(lines.size()) + linesPerPage - 1) / linesPerPage;
     char counter[12];
     snprintf(counter, sizeof(counter), "%d/%d", current, total);

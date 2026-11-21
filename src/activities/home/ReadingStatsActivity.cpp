@@ -45,8 +45,12 @@ int32_t tzOffsetSec(const int64_t nowEpoch) {
   struct tm utc {};
   localtime_r(&now, &local);
   gmtime_r(&now, &utc);
-  // mktime reads the struct as local time, so utc-as-local lands offset ahead.
-  return static_cast<int32_t>(mktime(&utc) - mktime(&local));
+  // Both mktime() calls read the struct as local time: local fields land back
+  // on `now`, while utc-as-local lands `offset` behind it — hence local - utc.
+  // (The reversed order returns the negated offset and, with tm_isdst unset
+  // by gmtime_r, also a wrong magnitude: the stats day then rolls over at
+  // noon instead of midnight.)
+  return static_cast<int32_t>(mktime(&local) - mktime(&utc));
 }
 
 }  // namespace

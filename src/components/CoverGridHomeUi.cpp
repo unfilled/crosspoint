@@ -15,6 +15,7 @@
 #include "icons/folder.h"
 #include "icons/library.h"
 #include "icons/settings2.h"
+#include "icons/stats.h"
 #include "icons/transfer.h"
 #include "util/BookProgress.h"
 
@@ -283,18 +284,28 @@ void CoverGridHomeUi::drawGrid(UiScreen& screen) {
 }
 
 void CoverGridHomeUi::drawTabs(UiScreen& screen, fui::Rect rect) {
-  static constexpr const uint8_t* ICONS[] = {FolderIcon, LibraryIcon, BlocksIcon, TransferIcon, Settings2Icon};
-  int count = 0;
-  for (int i = 0; i < 5; ++i) {
-    if (i == 2 && !hasOpds) continue;
-    auto& tab = tabItems[count];
-    tab.value = books->size() + count;
+  // Tabs follow the classic home menu order (HomeMenuItem): browser, library,
+  // [OPDS/plugins], transfer, reading stats, settings. The OPDS tab exists
+  // only when the library slot is present, and the menu numbering compresses
+  // accordingly — indexToMenuItem() reserves no hole for the hidden slot (its
+  // `hasOpds && idx == i++` short-circuits without advancing). Values carry
+  // the compressed menu index; HomeActivity::activateSelection() maps them
+  // back through the same function. The old code compressed the ICONS but not
+  // the values, which shifted the whole row by one: the Settings icon opened
+  // Reading stats and Settings became unreachable from the cover grid.
+  static constexpr const uint8_t* ICONS_NO_OPDS[] = {FolderIcon, LibraryIcon, TransferIcon, StatsIcon,
+                                                     Settings2Icon};
+  static constexpr const uint8_t* ICONS_WITH_OPDS[] = {FolderIcon,  LibraryIcon, BlocksIcon,
+                                                       TransferIcon, StatsIcon,   Settings2Icon};
+  const int tabCount = hasOpds ? 6 : 5;
+  for (int i = 0; i < tabCount; ++i) {
+    auto& tab = tabItems[i];
+    tab.value = books->size() + i;
     tab.selected = selected == tab.value;
     tab.label = nullptr;
-    ++count;
   }
   tabs.tabs = tabItems.data();
-  tabs.count = count;
+  tabs.count = tabCount;
   tabs.layout = fui::TabBarLayout::SpaceBetween;
   tabs.action = SELECT;
   tabs.inputMask = fui::InputTouch;
@@ -303,8 +314,8 @@ void CoverGridHomeUi::drawTabs(UiScreen& screen, fui::Rect rect) {
   tabs.iconPainter = [](fui::DrawTarget&, fui::Rect iconRect, const fui::TabItem& tab, uint8_t, void* user) {
     const auto& self = *static_cast<CoverGridHomeUi*>(user);
     const int index = tab.value - static_cast<int>(self.books->size());
-    const int icon = !self.hasOpds && index >= 2 ? index + 1 : index;
-    self.renderer.drawIcon(ICONS[icon], iconRect.x, iconRect.y, iconRect.width);
+    const auto* icons = self.hasOpds ? ICONS_WITH_OPDS : ICONS_NO_OPDS;
+    self.renderer.drawIcon(icons[index], iconRect.x, iconRect.y, iconRect.width);
     return true;
   };
   // No pill fill; the underline marks the selected tab.
