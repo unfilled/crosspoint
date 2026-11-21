@@ -10,6 +10,10 @@ constexpr int64_t NOW = 1800000000;              // arbitrary fixed "now"
 constexpr int32_t TZ = 6 * 3600;                 // UTC+6
 constexpr int64_t DAY = 86400;
 
+// Mirror of the aggregation's localDayIndex ((epoch + tz) / 86400) so tests
+// can name days without reaching into the library's internals.
+int32_t dayOf(const int64_t epoch) { return static_cast<int32_t>((epoch + TZ) / 86400); }
+
 ReadingSessionRecord rec(const char* path, const int64_t startEpoch, const uint32_t durationSec) {
   ReadingSessionRecord r;
   r.startEpoch = startEpoch;
@@ -90,6 +94,89 @@ TEST(ReadingStatsAggregate, TopBooksSortedAndCapped) {
   for (size_t i = 1; i < s.topBooks.size(); ++i) {
     EXPECT_GE(s.topBooks[i - 1].seconds, s.topBooks[i].seconds);
   }
+}
+
+// ---------------------------------------------------- dashboard extensions ---
+
+// NOW must resolve to a local day-of-month so the month grid can be checked
+// against the calendar length independently of the aggregation.
+TEST(ReadingStatsAggregate, MonthGridSpansTheWholeMonth) {
+  const int32_t today = dayOf(NOW);
+  const auto s = aggregateReadingStats({rec("/a.epub", NOW - 60, 120)}, NOW, TZ);
+  ASSERT_FALSE(s.monthDays.empty());
+  // Contiguous grid: front..back with no gaps.
+  EXPECT_EQ(s.monthDays.front().dayIndex + s.monthDays.size() - 1, static_cast<size_t>(s.monthDays.back().dayIndex));
+  // The grid covers the whole month: today falls inside, and future days of
+  // the month are included as empty cells (the sleep dashboard draws them as
+  // dashed placeholders, like the reference design).
+  EXPECT_LE(s.monthDays.front().dayIndex, today);
+  EXPECT_GE(s.monthDays.back().dayIndex, today);
+  EXPECT_LT(s.monthDays.back().dayIndex - today, 31);
+  EXPECT_EQ(s.monthDays[today - s.monthDays.front().dayIndex].dayIndex, today);
+}
+
+TEST(ReadingStatsAggregate, MonthGridBucketsTodaySessions) {
+  const auto s = aggregateReadingStats({rec("/a.epub", NOW - 60, 120)}, NOW, TZ);
+  const int32_t today = dayOf(NOW);
+  uint32_t bucketForToday = 0;
+  for (const auto& md : s.monthDays) {
+    if (md.dayIndex == today) bucketForToday = md.seconds;
+  }
+  EXPECT_EQ(bucketForToday, 120u);
+  // Days before today stay empty in this single-session scenario.
+  uint32_t others = 0;
+  for (const auto& md : s.monthDays) {
+    if (md.dayIndex != today) others += md.seconds;
+  }
+  EXPECT_EQ(others, 0u);
+}
+
+TEST(ReadingStatsAggregate, StreakCountsConsecutiveReadingDays) {
+  const int32_t today = dayOf(NOW);
+  std::vector<ReadingSessionRecord> records;
+  // Days -4..-1 and today have reading; -5 and older do not -> streak = 5.
+  for (int age = 4; age >= 0; --age) {
+    records.push_back(rec("/a.epub", (static_cast<int64_t>(today) - age) * DAY + 3600, 60));
+  }
+  records.push_back(rec("/a.epub", (static_cast<int64_t>(today) - 7) * DAY + 3600, 60));  // older, breaks nothing
+  const auto s = aggregateReadingStats(records, NOW, TZ);
+  EXPECT_EQ(s.streakDays, 5u);
+}
+
+TEST(ReadingStatsAggregate, StreakSurvivesTodayWithoutReading) {
+  const int32_t today = dayOf(NOW);
+  std::vector<ReadingSessionRecord> records;
+  // Reading yesterday and the day before, none today yet: the streak through
+  // yesterday still counts (the day is not over).
+  records.push_back(rec("/a.epub", (static_cast<int64_t>(today) - 1) * DAY + 3600, 60));
+  records.push_back(rec("/a.epub", (static_cast<int64_t>(today) - 2) * DAY + 3600, 60));
+  const auto s = aggregateReadingStats(records, NOW, TZ);
+  EXPECT_EQ(s.streakDays, 2u);
+}
+
+TEST(ReadingStatsAggregate, StreakBreaksOnEmptyDay) {
+  const int32_t today = dayOf(NOW);
+  std::vector<ReadingSessionRecord> records;
+  records.push_back(rec("/a.epub", (static_cast<int64_t>(today) - 1) * DAY + 3600, 60));
+  records.push_back(rec("/a.epub", (static_cast<int64_t>(today) - 3) * DAY + 3600, 60));  // gap at -2
+  const auto s = aggregateReadingStats(records, NOW, TZ);
+  EXPECT_EQ(s.streakDays, 1u);
+}
+
+TEST(ReadingStatsAggregate, TodayBooksPerBookMinutes) {
+  const auto s = aggregateReadingStats(
+      {
+          rec("/a.epub", NOW - 60, 300),
+          rec("/a.epub", NOW - 30, 120),
+          rec("/b.epub", NOW - 40, 90),
+          rec("/c.epub", NOW - DAY, 500),  // yesterday: not a today row
+      },
+      NOW, TZ);
+  ASSERT_EQ(s.todayBooks.size(), 2u);
+  EXPECT_EQ(s.todayBooks[0].path, "/a.epub");  // seconds descending
+  EXPECT_EQ(s.todayBooks[0].seconds, 420u);
+  EXPECT_EQ(s.todayBooks[1].path, "/b.epub");
+  EXPECT_EQ(s.todayBooks[1].seconds, 90u);
 }
 
 // ------------------------------------------------------------- store (fake FS) ---

@@ -149,6 +149,29 @@ ReadingStatsSummary aggregateReadingStats(const std::vector<ReadingSessionRecord
   for (int i = 0; i < DAY_COUNT; ++i) summary.days[i].dayIndex = today - (DAY_COUNT - 1 - i);
 
   std::map<std::string, ReadingStatsBook> byBook;
+  // Dashboard buckets (this fork): month grid and per-book-today, both keyed
+  // by local day index. dayIndex counts local days since the epoch, so the
+  // 1st of the month is today - (local day-of-month - 1); the month length
+  // comes from the usual month table with a leap-year rule for February.
+  {
+    const time_t shiftedNow = nowEpoch + tzOffsetSec;  // gmtime of this == local wall clock
+    struct tm localNow {};
+    gmtime_r(&shiftedNow, &localNow);
+    static constexpr int MONTH_LEN[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const int month0 = localNow.tm_mon;
+    int monthLen = MONTH_LEN[month0];
+    if (month0 == 1) {
+      const int year = localNow.tm_year + 1900;
+      const bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+      monthLen = leap ? 29 : 28;
+    }
+    const int32_t monthStart = today - (localNow.tm_mday - 1);
+    summary.monthDays.resize(monthLen);
+    for (int i = 0; i < monthLen; ++i) summary.monthDays[i].dayIndex = monthStart + i;
+  }
+
+  std::map<std::string, uint32_t> todayByBook;  // per-book seconds today (dashboard card)
+
   for (const auto& rec : records) {
     ++summary.sessions;
     summary.totalSeconds += rec.durationSec;
@@ -161,9 +184,37 @@ ReadingStatsSummary aggregateReadingStats(const std::vector<ReadingSessionRecord
     const int age = today - day;
     if (age < 0 || age >= DAY_COUNT) continue;
     summary.days[DAY_COUNT - 1 - age].seconds += rec.durationSec;
-    if (age == 0) summary.todaySeconds += rec.durationSec;
+    if (age == 0) {
+      summary.todaySeconds += rec.durationSec;
+      todayByBook[rec.bookPath] += rec.durationSec;
+    }
     if (age < 7) summary.weekSeconds += rec.durationSec;
+    for (auto& md : summary.monthDays) {
+      if (md.dayIndex == day) {
+        md.seconds += rec.durationSec;
+        break;
+      }
+    }
   }
+
+  // Streak: consecutive days with reading, counting back from today; when
+  // today has no reading yet the streak through yesterday still counts (the
+  // day is not over). Bounded by the 14-day window.
+  {
+    int i = static_cast<int>(summary.days.size()) - 1;
+    if (i >= 0 && summary.days[i].seconds == 0) --i;  // today not started yet: count through yesterday
+    int streak = 0;
+    while (i >= 0 && summary.days[i].seconds > 0) {
+      ++streak;
+      --i;
+    }
+    summary.streakDays = static_cast<uint16_t>(streak);
+  }
+
+  summary.todayBooks.reserve(todayByBook.size());
+  for (auto& [path, seconds] : todayByBook) summary.todayBooks.push_back({path, seconds});
+  std::sort(summary.todayBooks.begin(), summary.todayBooks.end(),
+            [](const ReadingStatsBookToday& a, const ReadingStatsBookToday& b) { return a.seconds > b.seconds; });
 
   summary.distinctBooks = static_cast<uint32_t>(byBook.size());
   summary.topBooks.reserve(byBook.size() < 10 ? byBook.size() : 10);

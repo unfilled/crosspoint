@@ -39,6 +39,18 @@ struct ReadingStatsBook {
   uint32_t sessions = 0;
 };
 
+// One row of the month calendar grid (sleep-screen dashboard): local day
+// index (to derive the weekday / day-of-month) and reading seconds that day.
+struct ReadingStatsMonthDay {
+  int32_t dayIndex = 0;  // local days since the Unix epoch
+  uint32_t seconds = 0;
+};
+
+struct ReadingStatsBookToday {
+  std::string path;
+  uint32_t seconds = 0;
+};
+
 struct ReadingStatsSummary {
   uint32_t sessions = 0;
   uint64_t totalSeconds = 0;
@@ -47,6 +59,10 @@ struct ReadingStatsSummary {
   uint32_t distinctBooks = 0;
   std::vector<ReadingStatsDay> days;       // last 14 local days, oldest first, zero-filled
   std::vector<ReadingStatsBook> topBooks;  // up to 10, seconds descending
+  // Dashboard extensions (this fork), computed from the same raw records:
+  uint16_t streakDays = 0;  // consecutive days with reading, ending today or yesterday
+  std::vector<ReadingStatsMonthDay> monthDays;  // local days of the month containing `now`, 1st..month end
+  std::vector<ReadingStatsBookToday> todayBooks;  // per-book seconds today, seconds descending
 };
 
 // Pure aggregation (host-testable): bucket sessions into local days using the
