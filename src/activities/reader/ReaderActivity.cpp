@@ -133,7 +133,7 @@ void ReaderActivity::flushReaderSession() {
   // Reading statistics get every emit-worthy session, with or without plugin
   // subscribers; the store decides durability, plugins only get events.
   if (readerSession.isEmitWorthy()) {
-    READING_STATS.addSession(bookPath, readerSession.startTime(), readerSession.durationSeconds(),
+    READING_STATS_STORE.addSession(bookPath, readerSession.startTime(), readerSession.durationSeconds(),
                              readerSession.startProgressBp(), readerSession.endProgressBp());
   }
   if (!readerSession.isEmitWorthy() || !pluginevents::anySubscriber(pluginevents::Event::ReaderSession)) {

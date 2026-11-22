@@ -17,8 +17,25 @@
 // A torn tail record (power loss mid-append) is dropped on read.
 
 #include <cstdint>
+#include <ctime>
 #include <string>
 #include <vector>
+
+// UTC offset (seconds) of the active timezone (TZ is pushed into newlib at
+// boot); 0 when wall-clock time is not trusted yet. Both mktime() calls read
+// the struct as local time: local fields land back on `now`, while utc-as-
+// local lands `offset` behind it — hence local minus utc (the reversed order
+// returns the negated offset and, with tm_isdst unset by gmtime_r, also a
+// wrong magnitude: the stats day would roll over at noon instead of midnight).
+inline int32_t readingStatsTzOffsetSec(int64_t nowEpoch) {
+  if (nowEpoch <= 0) return 0;
+  const time_t now = static_cast<time_t>(nowEpoch);
+  struct tm local {};
+  struct tm utc {};
+  localtime_r(&now, &local);
+  gmtime_r(&now, &utc);
+  return static_cast<int32_t>(mktime(&local) - mktime(&utc));
+}
 
 struct ReadingSessionRecord {
   int64_t startEpoch = 0;
@@ -90,4 +107,4 @@ class ReadingStatsStore {
   ReadingStatsStore() = default;
 };
 
-#define READING_STATS ReadingStatsStore::getInstance()
+#define READING_STATS_STORE ReadingStatsStore::getInstance()

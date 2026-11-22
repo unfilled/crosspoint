@@ -3,6 +3,7 @@
 #include <BoardConfig.h>
 #include <GfxRenderer.h>
 #include <I18n.h>
+#include <fontIds.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -136,6 +137,29 @@ void CoverGridHomeUi::draw(UiScreen& screen) {
     drawHeaderBand();
     return;
   }
+  if (dashboardLayout) {
+    // Dashboard cards replace the hero + grid; the featured card keeps the
+    // same book-card treatment, the row of covers shrinks to a strip.
+    const fui::Rect body = screen.body();
+    // Badge text style for the cover painter (runs inside drawGrid below).
+    dashBadgeStyle = theme.smallText;
+    dashBadgeStyle.align = fui::TextAlign::Center;
+    dashBadgeStyleValid = true;
+    if (!coverPercentsLoaded) {
+      loadCoverPercents();  // SD reads; refreshed per home entry (see onEnter)
+      coverPercentsLoaded = true;
+    }
+    drawDashboardCards(screen, screen.takeTop(std::min<int>(body.height * 2 / 5, 175), theme.spaceSm));
+    const int coverRowHeight = std::max(1, (screen.body().height - theme.spaceSm) / 2);
+    drawCurrent(screen, screen.takeTop(std::max<int>(coverRowHeight + 24, screen.body().height / 3), theme.spaceSm),
+                coverRowHeight);
+    drawGrid(screen);
+    tabRect.x = gridBounds.x + grid.cellInset.left;
+    tabRect.width = gridBounds.width - grid.cellInset.left - grid.cellInset.right;
+    drawTabs(screen, fitTabWidth(tabRect));
+    drawHeaderBand();
+    return;
+  }
   // Hero cover matches the grid covers: the body splits into three equal
   // cover rows (hero + two grid rows), so the featured section is one row
   // tall and every cover on screen shares one size. The metadata floor still
@@ -255,6 +279,74 @@ fui::Rect CoverGridHomeUi::layoutGrid(fui::Rect rect) {
   return rect;
 }
 
+void CoverGridHomeUi::drawDashboardCards(UiScreen& screen, freeink::ui::Rect rect) {
+  // Two framed cards: the month calendar (left, wider) and today's reading
+  // time + streak (right). Data comes from the Phase-A aggregation via
+  // setStatsSummary(); with no summary the cards render as empty frames.
+  renderer.drawRect(rect.x, rect.y, rect.width, rect.height, 1);
+  const int16_t split = rect.x + static_cast<int16_t>(rect.width * 58 / 100);
+  renderer.drawLine(split, rect.y, split, rect.y + rect.height, 1);
+
+  const int32_t todayDayIndex = stats && !stats->days.empty() ? stats->days.back().dayIndex : -1;
+
+  // --- calendar card: one cell per day of the month, filled when read ---
+  const auto drawLabel = [&](const int16_t x, const int16_t y, const char* label) {
+    auto style = screen.theme().smallText;
+    style.bold = true;
+    fui::Rect r{x, y, split - rect.x - 8, screen.target().lineHeight(style.font)};
+    if (x > split) r = {split + 8, y, rect.x + rect.width - split - 8, r.height};
+    screen.target().text(r, label, style);
+  };
+  const int16_t labelH = screen.target().lineHeight(screen.theme().smallText.font);
+  drawLabel(rect.x + 8, rect.y + 6, tr(STR_DASH_THIS_MONTH));
+  drawLabel(split + 8, rect.y + 6, tr(STR_DASH_TODAY));
+
+  if (!stats || stats->monthDays.empty() || todayDayIndex < 0) return;
+
+  // Calendar cells: 7 columns, the week starts on Monday — the leading blank
+  // cells come from the 1st's weekday (epoch day 0 was a Thursday: Sunday-first
+  // would be (dayIndex + 4) % 7, Monday-first is (dayIndex + 3) % 7).
+  const int32_t firstDay = stats->monthDays.front().dayIndex;
+  const int leading = static_cast<int>((firstDay + 3) % 7);
+  const int monthLen = static_cast<int>(stats->monthDays.size());
+  const int16_t calX = rect.x + 10;
+  const int16_t calW = split - rect.x - 20;
+  const int cellW = calW / 7;
+  const int cellH = std::max(14, (rect.height - labelH - 20) / 6);
+  const int16_t gridY = rect.y + labelH + 14;
+  for (int d = 0; d < monthLen; d++) {
+    const int cellIndex = leading + d;
+    const int16_t cx = calX + (cellIndex % 7) * cellW;
+    const int16_t cy = gridY + (cellIndex / 7) * cellH;
+    const uint32_t seconds = stats->monthDays[d].seconds;
+    if (stats->monthDays[d].dayIndex == todayDayIndex) {
+      // Today: a double border marks the current day.
+      renderer.drawRect(cx, cy, cellW - 2, cellH - 2, 1);
+      renderer.drawRect(cx + 2, cy + 2, cellW - 6, cellH - 6, 1);
+    } else if (seconds > 0) {
+      renderer.fillRect(cx + 3, cy + 2, cellW - 6, cellH - 4, true);
+    } else {
+      renderer.drawRect(cx + 2, cy + 1, cellW - 4, cellH - 3, 1);
+    }
+  }
+
+  // --- today card: minutes + streak ---
+  char big[24];
+  snprintf(big, sizeof(big), "%u", stats->todaySeconds / 60);
+  const int16_t todayX = split + 10;
+  const int16_t numY = rect.y + labelH + 16;
+  // Big number in the largest built-in reader face; the unit rides at its
+  // base, separated by a real space so "3мин" never reads as one token.
+  renderer.drawText(NOTOSANS_18_FONT_ID, todayX, numY, big, true, EpdFontFamily::REGULAR);
+  const int numW = renderer.getTextWidth(NOTOSANS_18_FONT_ID, big, EpdFontFamily::REGULAR);
+  const int spaceW = renderer.getSpaceWidth(UI_12_FONT_ID, EpdFontFamily::REGULAR);
+  renderer.drawText(UI_12_FONT_ID, todayX + numW + spaceW, numY + 10, tr(STR_DASH_MIN), true, EpdFontFamily::REGULAR);
+  char streakBuf[32];
+  snprintf(streakBuf, sizeof(streakBuf), "%s: %u", tr(STR_DASH_STREAK), stats->streakDays);
+  renderer.drawText(UI_12_FONT_ID, todayX, numY + renderer.getLineHeight(NOTOSANS_18_FONT_ID, 1.0f) + 6, streakBuf,
+                    true, EpdFontFamily::REGULAR);
+}
+
 void CoverGridHomeUi::drawGrid(UiScreen& screen) {
   const auto rect = gridBounds;
   grid.count = books->size() > 1 ? books->size() - 1 : 0;
@@ -325,6 +417,17 @@ void CoverGridHomeUi::drawTabs(UiScreen& screen, fui::Rect rect) {
   fui::tabBar(screen.frame(), rect, tabs);
 }
 
+void CoverGridHomeUi::loadCoverPercents() {
+  for (int i = 0; i < GRID_COLUMNS; ++i) {
+    const size_t book = 1 + i;  // the covers row starts after the featured book
+    const int percent =
+        book < books->size() ? BookProgress::loadBookProgress((*books)[book].path) : -2;  // -2 = empty slot
+    coverPercent[i] = percent;
+    if (percent < 0) snprintf(coverBadgeText[i], sizeof(coverBadgeText[i]), "NEW");
+    else snprintf(coverBadgeText[i], sizeof(coverBadgeText[i]), "%d%%", percent);
+  }
+}
+
 bool CoverGridHomeUi::paintFramedCover(fui::DrawTarget& target, fui::Rect rect, size_t index) {
   constexpr int16_t SHADOW_OFFSET = 2;
   const auto ink = fui::Paint::solid(fui::Color::Black);
@@ -333,5 +436,17 @@ bool CoverGridHomeUi::paintFramedCover(fui::DrawTarget& target, fui::Rect rect, 
   // The false spine draws inside the cover paint (HomeCoverCache), glued to
   // the art's left edge, so it stays aligned whatever each cover's margin is.
   const bool drawn = index < coverPaths.size() && coverCache.paint(rect, index, coverPaths[index]);
+  // Dashboard cover badges: a white plate with the reading progress (or NEW
+  // for an unopened book) pinned to the cover's top-right corner. The hero
+  // card (index 0) carries its progress in the text and gets no badge.
+  if (dashboardLayout && index > 0 && index <= GRID_COLUMNS && dashBadgeStyleValid &&
+      coverBadgeText[index - 1][0] != '\0') {
+    constexpr int16_t BADGE_W = 44;
+    constexpr int16_t BADGE_H = 18;
+    const fui::Rect badge{static_cast<int16_t>(rect.x + rect.width - BADGE_W - 2),
+                          static_cast<int16_t>(rect.y + 2), BADGE_W, BADGE_H};
+    target.fill(badge, fui::Paint::solid(fui::Color::White));
+    target.text(badge, coverBadgeText[index - 1], dashBadgeStyle);
+  }
   return drawn;
 }

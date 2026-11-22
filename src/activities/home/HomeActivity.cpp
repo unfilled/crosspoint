@@ -11,6 +11,7 @@
 #include <LibraryBuilder.h>
 #include <LibraryIndexFile.h>
 #include <Memory.h>
+#include <TrustedTime.h>
 #include <Utf8.h>
 #include <Xtc.h>
 
@@ -274,6 +275,15 @@ void HomeActivity::onEnter() {
     fillCoverGridFromLibrary();
     resolveGridCoverPaths();
     coverGridUi->begin(recentBooks, hasLibrarySlot(), hasContinueReading);
+    // Dashboard cards (this fork): fresh per-entry load — sessions append on
+    // reader exit/sleep, so a cached summary could show stale days.
+    const int64_t now = trustedtime::trustedNow();
+    homeStats = READING_STATS_STORE.loadSummary(now, readingStatsTzOffsetSec(now), homeStats)
+                    ? homeStats
+                    : ReadingStatsSummary{};
+    coverGridUi->setStatsSummary(&homeStats);
+    coverGridUi->setDashboardLayout(SETTINGS.uiTheme == CrossPointSettings::DASHBOARD);
+    if (SETTINGS.uiTheme == CrossPointSettings::DASHBOARD) coverGridUi->loadCoverPercents();
   }
 
   const auto base = static_cast<int>(recentBooks.size());

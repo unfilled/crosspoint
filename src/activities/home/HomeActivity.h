@@ -7,12 +7,14 @@
 #include "activities/Activity.h"
 #include "components/CoverGridHomeUi.h"
 #include "util/ButtonNavigator.h"
+#include "util/ReadingStats.h"
 
 struct Rect;
 
 class HomeActivity final : public Activity {
   std::unique_ptr<CoverGridHomeUi> coverGridUi;
   ButtonNavigator buttonNavigator;
+  ReadingStatsSummary homeStats;  // dashboard cards; refreshed on every home entry
   int selectorIndex = 0;
   bool recentsLoading = false;
   bool recentsLoaded = false;

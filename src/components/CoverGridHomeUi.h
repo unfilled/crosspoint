@@ -10,6 +10,7 @@
 #include "components/bars/tab-bar.h"
 #include "components/media/book-card.h"
 #include "components/media/cover-grid.h"
+#include "util/ReadingStats.h"
 
 class CoverGridHomeUi final : public UiAppHost {
  public:
@@ -22,6 +23,13 @@ class CoverGridHomeUi final : public UiAppHost {
   void begin(const std::vector<RecentBook>& books, bool hasOpds, bool hasContinueReading);
   void refreshCoverPaths();
   void setSelection(int selection) { selected = selection; }
+  // Dashboard layout: the grid area is replaced by the reading-stats cards
+  // (month calendar, today/streak, per-book minutes on the featured card).
+  void setDashboardLayout(bool on) { dashboardLayout = on; }
+  void setStatsSummary(const ReadingStatsSummary* summary) { stats = summary; }
+  // Dashboard cover badges: percent per grid cover, refreshed per home entry
+  // (progress changes while reading).
+  void loadCoverPercents();
   int selectedAction(const MappedInputManager& input);
   // Exact generation height, shared by every slot and recorded during draw.
   // Thumbs must be generated at the drawn size: rescaling a dithered 1-bit
@@ -37,11 +45,20 @@ class CoverGridHomeUi final : public UiAppHost {
   void drawEmpty(UiScreen& screen);
   void drawCurrent(UiScreen& screen, freeink::ui::Rect rect, int coverRowHeight);
   void drawGrid(UiScreen& screen);
+  void drawDashboardCards(UiScreen& screen, freeink::ui::Rect rect);
   freeink::ui::Rect layoutGrid(freeink::ui::Rect rect);
   void drawTabs(UiScreen& screen, freeink::ui::Rect rect);
   bool paintFramedCover(freeink::ui::DrawTarget& target, freeink::ui::Rect rect, size_t index);
   void refreshCoverPath(size_t index);
   void noteThumbHeight(int slotHeight);
+  // Dashboard cover badges: percent per grid cover (books 1..3); -1 = not
+  // started ("NEW"), -2 = the slot has no book (no badge).
+  void loadCoverPercents();
+  int coverPercent[GRID_COLUMNS] = {-1, -1, -1};
+  char coverBadgeText[GRID_COLUMNS][8] = {};
+  bool coverPercentsLoaded = false;
+  freeink::ui::TextStyle dashBadgeStyle{};
+  bool dashBadgeStyleValid = false;
 
   HomeCoverCache coverCache;
   GfxRenderer& renderer;
@@ -55,6 +72,9 @@ class CoverGridHomeUi final : public UiAppHost {
   bool hasOpds = false;
   bool hasContinueReading = false;
   char progressText[12]{};
+  char todayMinutesText[16]{};
+  bool dashboardLayout = false;
+  const ReadingStatsSummary* stats = nullptr;
   // Component styles and interaction tables stay off the render task's stack.
   freeink::ui::BookCardProps card;
   freeink::ui::CoverGridProps grid;

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <set>
 
 namespace {
 
@@ -197,16 +198,19 @@ ReadingStatsSummary aggregateReadingStats(const std::vector<ReadingSessionRecord
     }
   }
 
-  // Streak: consecutive days with reading, counting back from today; when
-  // today has no reading yet the streak through yesterday still counts (the
-  // day is not over). Bounded by the 14-day window.
+  // Streak: consecutive local days with reading, counting back from today;
+  // when today has no reading yet the streak through yesterday still counts
+  // (the day is not over). Computed from ALL records — uncapped, so a streak
+  // spanning multiple months reads true (unlike the 14-day summary window).
   {
-    int i = static_cast<int>(summary.days.size()) - 1;
-    if (i >= 0 && summary.days[i].seconds == 0) --i;  // today not started yet: count through yesterday
+    std::set<int32_t> readingDays;
+    for (const auto& r : records) readingDays.insert(localDayIndex(r.startEpoch, tzOffsetSec));
+    int day = today;
+    if (readingDays.count(day) == 0) --day;  // today not started yet: count through yesterday
     int streak = 0;
-    while (i >= 0 && summary.days[i].seconds > 0) {
+    while (readingDays.count(day) > 0) {
       ++streak;
-      --i;
+      --day;
     }
     summary.streakDays = static_cast<uint16_t>(streak);
   }
