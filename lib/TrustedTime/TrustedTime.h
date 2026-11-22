@@ -40,6 +40,12 @@ void note();
 // Call whenever a Wi-Fi station connection comes up. No-op while running.
 void startSync();
 
+// Manually set the clock (Settings > Clock, no Wi-Fi needed): the entered
+// wall time is authoritative for both the system clock and the floor — down
+// as well as up, like an SNTP answer — so an ahead RTC or a poisoned floor
+// is corrected on the spot. Out-of-range values are ignored.
+void adoptManual(int64_t epoch);
+
 // Blocking SNTP sync with a deadline, for callers that need the wall clock
 // right now (e.g. progress-sync timestamps). Returns true when synced.
 bool syncNow(uint32_t timeoutMs);

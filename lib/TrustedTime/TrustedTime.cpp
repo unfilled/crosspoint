@@ -62,8 +62,33 @@ void writeFloor(const int64_t value) {
   prefs.end();
 }
 
+// An SNTP answer is authoritative. When a sync steps the clock BELOW the
+// current floor, the floor itself was wrong — a once-too-far-ahead reading
+// (bad RTC sample, one faulty server answer) got persisted and would
+// otherwise pin trustedNow() above the real clock indefinitely: the floor
+// never ticks, so every stats day, dashboard date and session stamp freeze
+// on the poisoned instant until the real clock slowly catches up. Follow
+// the server down as well as up.
+void adoptSntpTime(const int64_t epoch) {
+  if (epoch < MIN_VALID_EPOCH || epoch > MAX_VALID_EPOCH) return;
+  int64_t previous;
+  portENTER_CRITICAL(&ramFloorLock);
+  previous = ramFloor;
+  ramFloor = epoch;
+  portEXIT_CRITICAL(&ramFloorLock);
+  writeFloor(epoch);
+  // Quiet during ordinary small-adjustment syncs; loud when a poisoned
+  // ahead-floor (or any real step) gets corrected — that is the event
+  // worth seeing in the log.
+  if (previous >= MIN_VALID_EPOCH && previous - epoch >= MIN_ADVANCE_SECS) {
+    LOG_INF("TIME", "clock stepped the floor back by %lld s", static_cast<long long>(previous - epoch));
+  }
+}
+
 // SNTP sync callback (lwIP task context; Preferences/NVS is mutex-guarded).
-void onTimeSynced(struct timeval*) { note(); }
+void onTimeSynced(struct timeval* tv) {
+  adoptSntpTime(static_cast<int64_t>(tv ? tv->tv_sec : time(nullptr)));
+}
 
 void configureSntp() {
   // SNTP uses UTC epochs regardless of the display timezone. Copy TZ before
@@ -123,6 +148,17 @@ void startSync() {
   configureSntp();
 }
 
+void adoptManual(const int64_t epoch) {
+  // Range check mirrors adopt(): an out-of-range entry leaves everything as is.
+  if (epoch < MIN_VALID_EPOCH || epoch > MAX_VALID_EPOCH) return;
+  timeval tv = {static_cast<time_t>(epoch), 0};
+  settimeofday(&tv, nullptr);
+  // The floor follows the entered time, down included (ahead RTC / poisoned
+  // floor otherwise pins trustedNow() in the future with no Wi-Fi to fix it).
+  adoptSntpTime(epoch);
+  LOG_INF("TIME", "manual clock set: %lld", static_cast<long long>(epoch));
+}
+
 bool syncNow(const uint32_t timeoutMs) {
   // configureSntp() (configTzTime) restarts SNTP if already running.
   configureSntp();
@@ -131,7 +167,12 @@ bool syncNow(const uint32_t timeoutMs) {
     delay(100);
   }
   const bool synced = sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED;
-  if (synced) note();
+  if (synced) {
+    // The notification callback already adopted the server time (down
+    // included); note() keeps the floor advancing for the ticking clock.
+    adoptSntpTime(static_cast<int64_t>(time(nullptr)));
+    note();
+  }
   return synced;
 }
 

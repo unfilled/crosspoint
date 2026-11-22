@@ -12,9 +12,15 @@
 struct Rect;
 
 class HomeActivity final : public Activity {
+  // Day-watch reload floor: a flapping clock must not turn the once-a-day
+  // dashboard reload into an SD-read storm.
+  static constexpr uint32_t DASH_STATS_MIN_RELOAD_MS = 30000;
+
   std::unique_ptr<CoverGridHomeUi> coverGridUi;
   ButtonNavigator buttonNavigator;
   ReadingStatsSummary homeStats;  // dashboard cards; refreshed on every home entry
+  int32_t homeStatsDay = -1;      // local day index the summary was loaded at
+  uint32_t lastStatsReloadMs = 0;
   int selectorIndex = 0;
   bool recentsLoading = false;
   bool recentsLoaded = false;
@@ -98,4 +104,9 @@ class HomeActivity final : public Activity {
   void loop() override;
   void render(RenderLock&&) override;
   bool isHomeActivity() const override { return true; }
+
+ private:
+  // Loads the reading summary for the dashboard cards and records the local
+  // day it belongs to (see the day-watch in loop()).
+  void refreshDashboardStats();
 };

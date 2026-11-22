@@ -145,10 +145,7 @@ void CoverGridHomeUi::draw(UiScreen& screen) {
     dashBadgeStyle = theme.smallText;
     dashBadgeStyle.align = fui::TextAlign::Center;
     dashBadgeStyleValid = true;
-    if (!coverPercentsLoaded) {
-      loadCoverPercents();  // SD reads; refreshed per home entry (see onEnter)
-      coverPercentsLoaded = true;
-    }
+    if (!coverPercentsLoaded) loadCoverPercents();  // normally done eagerly in onEnter
     drawDashboardCards(screen, screen.takeTop(std::min<int>(body.height * 2 / 5, 175), theme.spaceSm));
     const int coverRowHeight = std::max(1, (screen.body().height - theme.spaceSm) / 2);
     drawCurrent(screen, screen.takeTop(std::max<int>(coverRowHeight + 24, screen.body().height / 3), theme.spaceSm),
@@ -279,6 +276,10 @@ fui::Rect CoverGridHomeUi::layoutGrid(fui::Rect rect) {
   return rect;
 }
 
+void CoverGridHomeUi::setTodayLabel(const char* text) {
+  snprintf(todayLabelText, sizeof(todayLabelText), "%s", text ? text : "");
+}
+
 void CoverGridHomeUi::drawDashboardCards(UiScreen& screen, freeink::ui::Rect rect) {
   // Two framed cards: the month calendar (left, wider) and today's reading
   // time + streak (right). Data comes from the Phase-A aggregation via
@@ -293,13 +294,16 @@ void CoverGridHomeUi::drawDashboardCards(UiScreen& screen, freeink::ui::Rect rec
   const auto drawLabel = [&](const int16_t x, const int16_t y, const char* label) {
     auto style = screen.theme().smallText;
     style.bold = true;
-    fui::Rect r{x, y, split - rect.x - 8, screen.target().lineHeight(style.font)};
-    if (x > split) r = {split + 8, y, rect.x + rect.width - split - 8, r.height};
+    fui::Rect r{x, y, static_cast<int16_t>(split - rect.x - 8), screen.target().lineHeight(style.font)};
+    if (x > split)
+      r = {static_cast<int16_t>(split + 8), y, static_cast<int16_t>(rect.x + rect.width - split - 8), r.height};
     screen.target().text(r, label, style);
   };
   const int16_t labelH = screen.target().lineHeight(screen.theme().smallText.font);
   drawLabel(rect.x + 8, rect.y + 6, tr(STR_DASH_THIS_MONTH));
-  drawLabel(split + 8, rect.y + 6, tr(STR_DASH_TODAY));
+  // Date instead of "Today": it names the day the card's minutes belong to —
+  // and makes a drifted clock visible right on the dashboard.
+  drawLabel(split + 8, rect.y + 6, todayLabelText[0] != '\0' ? todayLabelText : tr(STR_DASH_TODAY));
 
   if (!stats || stats->monthDays.empty() || todayDayIndex < 0) return;
 
@@ -320,9 +324,11 @@ void CoverGridHomeUi::drawDashboardCards(UiScreen& screen, freeink::ui::Rect rec
     const int16_t cy = gridY + (cellIndex / 7) * cellH;
     const uint32_t seconds = stats->monthDays[d].seconds;
     if (stats->monthDays[d].dayIndex == todayDayIndex) {
-      // Today: a double border marks the current day.
+      // Today: the outer ring marks it; the plate fills once today has
+      // reading (the inner frame gives way to the fill).
+      if (seconds > 0) renderer.fillRect(cx + 3, cy + 2, cellW - 6, cellH - 4, true);
+      else renderer.drawRect(cx + 2, cy + 2, cellW - 6, cellH - 6, 1);
       renderer.drawRect(cx, cy, cellW - 2, cellH - 2, 1);
-      renderer.drawRect(cx + 2, cy + 2, cellW - 6, cellH - 6, 1);
     } else if (seconds > 0) {
       renderer.fillRect(cx + 3, cy + 2, cellW - 6, cellH - 4, true);
     } else {
@@ -330,17 +336,24 @@ void CoverGridHomeUi::drawDashboardCards(UiScreen& screen, freeink::ui::Rect rec
     }
   }
 
-  // --- today card: minutes + streak ---
-  char big[24];
-  snprintf(big, sizeof(big), "%u", stats->todaySeconds / 60);
+  // --- today card: hours + minutes + streak ---
   const int16_t todayX = split + 10;
   const int16_t numY = rect.y + labelH + 16;
-  // Big number in the largest built-in reader face; the unit rides at its
-  // base, separated by a real space so "3мин" never reads as one token.
-  renderer.drawText(NOTOSANS_18_FONT_ID, todayX, numY, big, true, EpdFontFamily::REGULAR);
-  const int numW = renderer.getTextWidth(NOTOSANS_18_FONT_ID, big, EpdFontFamily::REGULAR);
+  // "H ч M мин": big digits in the largest built-in reader face, small
+  // units at their base, separated by real spaces so tokens never glue.
+  // Hours stay shown below one hour too ("0 ч N мин") per the design.
   const int spaceW = renderer.getSpaceWidth(UI_12_FONT_ID, EpdFontFamily::REGULAR);
-  renderer.drawText(UI_12_FONT_ID, todayX + numW + spaceW, numY + 10, tr(STR_DASH_MIN), true, EpdFontFamily::REGULAR);
+  const auto drawBigWithUnit = [&](int16_t x, const uint32_t value, const char* unit) {
+    char num[8];
+    snprintf(num, sizeof(num), "%u", static_cast<unsigned>(value));
+    renderer.drawText(NOTOSANS_18_FONT_ID, x, numY, num, true, EpdFontFamily::REGULAR);
+    x = static_cast<int16_t>(x + renderer.getTextWidth(NOTOSANS_18_FONT_ID, num, EpdFontFamily::REGULAR) + spaceW);
+    renderer.drawText(UI_12_FONT_ID, x, numY + 10, unit, true, EpdFontFamily::REGULAR);
+    return static_cast<int16_t>(x + renderer.getTextWidth(UI_12_FONT_ID, unit, EpdFontFamily::REGULAR) + spaceW);
+  };
+  const int16_t afterHours =
+      drawBigWithUnit(todayX, stats->todaySeconds / 3600, tr(STR_DASH_HOUR));
+  drawBigWithUnit(afterHours, (stats->todaySeconds % 3600) / 60, tr(STR_DASH_MIN));
   char streakBuf[32];
   snprintf(streakBuf, sizeof(streakBuf), "%s: %u", tr(STR_DASH_STREAK), stats->streakDays);
   renderer.drawText(UI_12_FONT_ID, todayX, numY + renderer.getLineHeight(NOTOSANS_18_FONT_ID, 1.0f) + 6, streakBuf,
@@ -421,11 +434,15 @@ void CoverGridHomeUi::loadCoverPercents() {
   for (int i = 0; i < GRID_COLUMNS; ++i) {
     const size_t book = 1 + i;  // the covers row starts after the featured book
     const int percent =
-        book < books->size() ? BookProgress::loadBookProgress((*books)[book].path) : -2;  // -2 = empty slot
+        book < books->size() ? loadBookProgress((*books)[book].path) : -2;  // -2 = empty slot
     if (percent == -2) coverBadgeText[i][0] = '\0';  // no book in the slot: no badge
     else if (percent < 0) snprintf(coverBadgeText[i], sizeof(coverBadgeText[i]), "NEW");
     else snprintf(coverBadgeText[i], sizeof(coverBadgeText[i]), "%d%%", percent);
   }
+  // The flag lives here so the eager onEnter load and the lazy first-draw
+  // fallback agree on exactly one pass per home entry (a missing flag once
+  // made the first draw re-read all three books).
+  coverPercentsLoaded = true;
 }
 
 bool CoverGridHomeUi::paintFramedCover(fui::DrawTarget& target, fui::Rect rect, size_t index) {

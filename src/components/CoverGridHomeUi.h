@@ -27,6 +27,10 @@ class CoverGridHomeUi final : public UiAppHost {
   // (month calendar, today/streak).
   void setDashboardLayout(bool on) { dashboardLayout = on; }
   void setStatsSummary(const ReadingStatsSummary* summary) { stats = summary; }
+  // Right card heading: the aggregation's local "today" as DD.MM.YYYY (set on
+  // stats load). Falls back to the translated "Today" string when unset
+  // (untrusted clock).
+  void setTodayLabel(const char* text);
   // Dashboard cover badges: percent per grid cover, refreshed per home entry
   // (progress changes while reading).
   void loadCoverPercents();
@@ -70,6 +74,7 @@ class CoverGridHomeUi final : public UiAppHost {
   bool hasOpds = false;
   bool hasContinueReading = false;
   char progressText[12]{};
+  char todayLabelText[16]{};  // DD.MM.YYYY of the loaded summary's local day
   bool dashboardLayout = false;
   const ReadingStatsSummary* stats = nullptr;
   // Component styles and interaction tables stay off the render task's stack.

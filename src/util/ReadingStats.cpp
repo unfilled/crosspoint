@@ -134,7 +134,7 @@ bool rewriteStore(const ReadingSessionRecord* append, const char* renameFrom, co
 }
 
 int32_t localDayIndex(const int64_t epoch, const int32_t tzOffsetSec) {
-  return static_cast<int32_t>((epoch + tzOffsetSec) / 86400);
+  return readingStatsLocalDayIndex(epoch, tzOffsetSec);
 }
 
 }  // namespace

@@ -1,5 +1,6 @@
 #include "HomeActivity.h"
 
+#include <Arduino.h>
 #include <Bitmap.h>
 #include <Epub.h>
 #include <Fb2.h>
@@ -16,6 +17,7 @@
 #include <Xtc.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -275,13 +277,7 @@ void HomeActivity::onEnter() {
     fillCoverGridFromLibrary();
     resolveGridCoverPaths();
     coverGridUi->begin(recentBooks, hasLibrarySlot(), hasContinueReading);
-    // Dashboard cards (this fork): fresh per-entry load — sessions append on
-    // reader exit/sleep, so a cached summary could show stale days.
-    const int64_t now = trustedtime::trustedNow();
-    homeStats = READING_STATS_STORE.loadSummary(now, readingStatsTzOffsetSec(now), homeStats)
-                    ? homeStats
-                    : ReadingStatsSummary{};
-    coverGridUi->setStatsSummary(&homeStats);
+    refreshDashboardStats();
     coverGridUi->setDashboardLayout(SETTINGS.uiTheme == CrossPointSettings::DASHBOARD);
     if (SETTINGS.uiTheme == CrossPointSettings::DASHBOARD) coverGridUi->loadCoverPercents();
   }
@@ -291,6 +287,31 @@ void HomeActivity::onEnter() {
 
   // Trigger first update
   requestUpdate();
+}
+
+void HomeActivity::refreshDashboardStats() {
+  // Dashboard cards (this fork): fresh load of the reading summary — sessions
+  // append on reader exit/sleep, so a cached summary could show stale days.
+  if (!coverGridUi) return;
+  const int64_t now = trustedtime::trustedNow();
+  if (now <= 0) return;  // untrusted clock: keep whatever was loaded
+  const int32_t tz = readingStatsTzOffsetSec(now);
+  homeStatsDay = readingStatsLocalDayIndex(now, tz);
+  lastStatsReloadMs = millis();
+  // Diagnostic for the calendar-vs-stats day divergence seen on device:
+  // the loaded summary's tz/day. Demote to DBG once the cause is pinned.
+  LOG_INF("HOME", "dash stats: now=%lld tz=%d day=%d", static_cast<long long>(now), static_cast<int>(tz),
+          static_cast<int>(homeStatsDay));
+  homeStats = READING_STATS_STORE.loadSummary(now, tz, homeStats) ? homeStats : ReadingStatsSummary{};
+  coverGridUi->setStatsSummary(&homeStats);
+  // The right card's heading names the day the minutes belong to (the same
+  // local day the calendar marker and the aggregation use).
+  struct tm local {};
+  const time_t shifted = static_cast<time_t>(now + tz);  // gmtime of this == local wall clock
+  gmtime_r(&shifted, &local);
+  char dateText[16];
+  snprintf(dateText, sizeof(dateText), "%02d.%02d.%04d", local.tm_mday, local.tm_mon + 1, local.tm_year + 1900);
+  coverGridUi->setTodayLabel(dateText);
 }
 
 void HomeActivity::onExit() {
@@ -339,6 +360,23 @@ void HomeActivity::freeCoverBuffer() {
 }
 
 void HomeActivity::loop() {
+  // Dashboard day-watch: the summary (and its "today" marker) is loaded per
+  // entry; a local-midnight rollover or a clock correction while home stays
+  // on screen (e.g. NTP sync right after boot) would leave a stale marker on
+  // the wrong day. The check is pure arithmetic; the reload fires only when
+  // the local day actually moves, and at most once per 30 s so a flapping
+  // clock can never turn it into an SD-read storm.
+  if (coverGridUi && SETTINGS.uiTheme == CrossPointSettings::DASHBOARD) {
+    const int64_t now = trustedtime::trustedNow();
+    if (now > 0 && millis() - lastStatsReloadMs >= DASH_STATS_MIN_RELOAD_MS) {
+      const int32_t day = readingStatsLocalDayIndex(now, readingStatsTzOffsetSec(now));
+      if (day != homeStatsDay) {
+        refreshDashboardStats();
+        requestUpdate();
+      }
+    }
+  }
+
   const int menuCount = getMenuItemCount();
   const auto& metrics = UITheme::getInstance().getMetrics();
 

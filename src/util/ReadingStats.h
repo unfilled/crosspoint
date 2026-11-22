@@ -37,6 +37,13 @@ inline int32_t readingStatsTzOffsetSec(int64_t nowEpoch) {
   return static_cast<int32_t>(mktime(&local) - mktime(&utc));
 }
 
+// Local day index (days since the Unix epoch, in the active timezone): the
+// aggregation's day key. Shared so callers (e.g. the dashboard's day-watch)
+// compute exactly the same bucket the aggregation uses.
+inline int32_t readingStatsLocalDayIndex(const int64_t epoch, const int32_t tzOffsetSec) {
+  return static_cast<int32_t>((epoch + tzOffsetSec) / 86400);
+}
+
 struct ReadingSessionRecord {
   int64_t startEpoch = 0;
   uint32_t durationSec = 0;

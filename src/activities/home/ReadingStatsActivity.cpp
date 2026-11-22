@@ -29,10 +29,15 @@ void formatDuration(const uint64_t seconds, char* buf, const size_t bufSize) {
 }
 
 // Local day label "dd.mm" from a local day index (days since the epoch).
-void formatDay(const int32_t dayIndex, const int32_t tzOffsetSec, char* buf, const size_t bufSize) {
-  const time_t dayStartUtc = static_cast<time_t>(dayIndex) * 86400 - tzOffsetSec;
+// dayIndex counts (epoch + tz) / 86400, so gmtime(dayIndex * 86400) is the
+// day's local date directly. The previous form gmtime(dayIndex * 86400 - tz)
+// printed the UTC date of the local-midnight instant, which for any positive
+// timezone falls on the previous UTC day — every row label sat one day
+// behind its bucket.
+void formatDay(const int32_t dayIndex, char* buf, const size_t bufSize) {
+  const time_t localMidnight = static_cast<time_t>(dayIndex) * 86400;
   struct tm tm {};
-  gmtime_r(&dayStartUtc, &tm);
+  gmtime_r(&localMidnight, &tm);
   snprintf(buf, bufSize, "%02d.%02d", tm.tm_mday, tm.tm_mon + 1);
 }
 
@@ -54,7 +59,6 @@ void ReadingStatsActivity::onEnter() {
     requestUpdate();  // buildScreen shows the empty-state text
     return;
   }
-  const int32_t tz = tzOffsetSec(now);
 
   char value[24];
   const auto addSummaryRow = [this, &value](const char* label) {
@@ -75,7 +79,7 @@ void ReadingStatsActivity::onEnter() {
   bool firstDay = true;
   for (const auto& day : summary.days) {
     char label[8];
-    formatDay(day.dayIndex, tz, label, sizeof(label));
+    formatDay(day.dayIndex, label, sizeof(label));
     if (day.seconds > 0) {
       formatDuration(day.seconds, value, sizeof(value));
     } else {
