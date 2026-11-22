@@ -134,7 +134,7 @@ void ReaderActivity::flushReaderSession() {
   // subscribers; the store decides durability, plugins only get events.
   if (readerSession.isEmitWorthy()) {
     READING_STATS_STORE.addSession(bookPath, readerSession.startTime(), readerSession.durationSeconds(),
-                             readerSession.startProgressBp(), readerSession.endProgressBp());
+                                   readerSession.startProgressBp(), readerSession.endProgressBp());
   }
   if (!readerSession.isEmitWorthy() || !pluginevents::anySubscriber(pluginevents::Event::ReaderSession)) {
     readerSession.reset();

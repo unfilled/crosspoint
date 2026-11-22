@@ -24,7 +24,7 @@ class CoverGridHomeUi final : public UiAppHost {
   void refreshCoverPaths();
   void setSelection(int selection) { selected = selection; }
   // Dashboard layout: the grid area is replaced by the reading-stats cards
-  // (month calendar, today/streak, per-book minutes on the featured card).
+  // (month calendar, today/streak).
   void setDashboardLayout(bool on) { dashboardLayout = on; }
   void setStatsSummary(const ReadingStatsSummary* summary) { stats = summary; }
   // Dashboard cover badges: percent per grid cover, refreshed per home entry
@@ -51,10 +51,8 @@ class CoverGridHomeUi final : public UiAppHost {
   bool paintFramedCover(freeink::ui::DrawTarget& target, freeink::ui::Rect rect, size_t index);
   void refreshCoverPath(size_t index);
   void noteThumbHeight(int slotHeight);
-  // Dashboard cover badges: percent per grid cover (books 1..3); -1 = not
-  // started ("NEW"), -2 = the slot has no book (no badge).
-  void loadCoverPercents();
-  int coverPercent[GRID_COLUMNS] = {-1, -1, -1};
+  // Dashboard cover badges: text per grid cover (books 1..3) — "NN%", "NEW",
+  // or empty when the slot has no book (filled by loadCoverPercents).
   char coverBadgeText[GRID_COLUMNS][8] = {};
   bool coverPercentsLoaded = false;
   freeink::ui::TextStyle dashBadgeStyle{};
@@ -72,7 +70,6 @@ class CoverGridHomeUi final : public UiAppHost {
   bool hasOpds = false;
   bool hasContinueReading = false;
   char progressText[12]{};
-  char todayMinutesText[16]{};
   bool dashboardLayout = false;
   const ReadingStatsSummary* stats = nullptr;
   // Component styles and interaction tables stay off the render task's stack.

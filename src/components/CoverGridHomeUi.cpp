@@ -422,8 +422,8 @@ void CoverGridHomeUi::loadCoverPercents() {
     const size_t book = 1 + i;  // the covers row starts after the featured book
     const int percent =
         book < books->size() ? BookProgress::loadBookProgress((*books)[book].path) : -2;  // -2 = empty slot
-    coverPercent[i] = percent;
-    if (percent < 0) snprintf(coverBadgeText[i], sizeof(coverBadgeText[i]), "NEW");
+    if (percent == -2) coverBadgeText[i][0] = '\0';  // no book in the slot: no badge
+    else if (percent < 0) snprintf(coverBadgeText[i], sizeof(coverBadgeText[i]), "NEW");
     else snprintf(coverBadgeText[i], sizeof(coverBadgeText[i]), "%d%%", percent);
   }
 }

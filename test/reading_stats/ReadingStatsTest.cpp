@@ -163,6 +163,18 @@ TEST(ReadingStatsAggregate, StreakBreaksOnEmptyDay) {
   EXPECT_EQ(s.streakDays, 1u);
 }
 
+TEST(ReadingStatsAggregate, StreakSpansBeyondThe14DayWindow) {
+  // The dashboard streak comes from ALL records, not the 14-day summary
+  // window: 20 consecutive days ending today must read as 20, not clamp.
+  const int32_t today = dayOf(NOW);
+  std::vector<ReadingSessionRecord> records;
+  for (int age = 19; age >= 0; --age) {
+    records.push_back(rec("/a.epub", (static_cast<int64_t>(today) - age) * DAY + 3600, 60));
+  }
+  const auto s = aggregateReadingStats(records, NOW, TZ);
+  EXPECT_EQ(s.streakDays, 20u);
+}
+
 TEST(ReadingStatsAggregate, TodayBooksPerBookMinutes) {
   const auto s = aggregateReadingStats(
       {
