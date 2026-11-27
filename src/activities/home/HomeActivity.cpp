@@ -181,6 +181,16 @@ void HomeActivity::loadGridCover(RecentBook& book, int height, bool& showingLoad
       return;
     }
   }
+  // Negative-cache the failure: a zero-byte thumb reads as "tried, no cover".
+  // The exists() checks above gate every retry, and the paint path draws the
+  // placeholder on its own (a 0-byte BMP fails header parsing). The marker
+  // sits in the book's cache dir, so Clear Cache re-enables the attempt.
+  if (!book.coverBmpPath.empty()) {
+    HalFile marker;
+    if (Storage.openFileForWrite("HOME", UITheme::getCoverThumbPath(book.coverBmpPath, height), marker)) {
+      marker.close();
+    }
+  }
   book.coverBmpPath.clear();
 }
 
