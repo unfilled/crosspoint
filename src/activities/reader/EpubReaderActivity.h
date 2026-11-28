@@ -62,6 +62,7 @@ class EpubReaderActivity final : public ReaderActivity {
   bool recentsEntryRemoved = false;
   unsigned long bookmarkMessageTime = 0UL;
   bool pendingReadFolderMove = false;
+  bool pendingFinishedCacheClear = false;
 
   // Toolbar reader menu (SETTINGS.readerMenuStyle == READER_MENU_TOOLBAR): drawn
   // over the page instead of pushing the full-screen list menu. Select opens the
@@ -190,6 +191,10 @@ class EpubReaderActivity final : public ReaderActivity {
   void clearDeferredReposition();
   void rememberCurrentContentOffset();
   bool saveProgress(int spineIndex, int currentPage, int pageCount);
+  // Delete derived cache files (sections/html/images) of a finished book;
+  // covers, metadata and progress stay. Runs from the destructor, gated by
+  // pendingFinishedCacheClear.
+  void pruneFinishedBookCache();
   void jumpToPercent(int percent);
   // "Go to page": exact within the current chapter, byte-estimated across the
   // book (page numbers are render-dependent in reflowable formats).

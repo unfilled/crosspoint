@@ -61,6 +61,10 @@ bool showOnDevice(const SettingInfo& setting) {
       SETTINGS.shortPwrBtn != CrossPointSettings::SHORT_PWRBTN::FOOTNOTES) {
     return false;
   }
+  // Sub-toggle of clearFinishedBookCache: meaningless while the master is off.
+  if (setting.valuePtr == &CrossPointSettings::clearFinishedBookCacheFb2 && !SETTINGS.clearFinishedBookCache) {
+    return false;
+  }
   return true;
 }
 
@@ -69,7 +73,9 @@ bool showOnDevice(const SettingInfo& setting) {
 SettingsSection sectionFor(const SettingInfo& setting) {
   if (setting.valuePtr == &CrossPointSettings::libraryUseMetadata ||
       setting.valuePtr == &CrossPointSettings::removeReadBooksFromRecents ||
-      setting.valuePtr == &CrossPointSettings::moveFinishedToReadFolder) {
+      setting.valuePtr == &CrossPointSettings::moveFinishedToReadFolder ||
+      setting.valuePtr == &CrossPointSettings::clearFinishedBookCache ||
+      setting.valuePtr == &CrossPointSettings::clearFinishedBookCacheFb2) {
     return SettingsSection::Library;
   }
   if (setting.valuePtr == &CrossPointSettings::sleepTimeoutMinutes) return SettingsSection::Display;

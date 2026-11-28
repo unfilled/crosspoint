@@ -377,6 +377,12 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t removeReadBooksFromRecents = 0;
   // Move epub to /Read/ folder on SD card when finished (0 = disabled, 1 = enabled)
   uint8_t moveFinishedToReadFolder = 0;
+  // Delete derived caches (sections/html/extracted images) once a book reaches
+  // 100%; covers, metadata and progress are kept (0 = disabled, 1 = enabled)
+  uint8_t clearFinishedBookCache = 0;
+  // Also delete the synthetic EPUB converted from FB2 (the biggest artifact);
+  // reopening the book reconverts it
+  uint8_t clearFinishedBookCacheFb2 = 0;
   // Short press Back goes to file browser instead of home (0 = disabled, 1 = enabled)
   uint8_t backShortToFileBrowser = 0;
   // Image rendering mode in EPUB reader

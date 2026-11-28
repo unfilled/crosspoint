@@ -241,6 +241,11 @@ EpubReaderActivity::~EpubReaderActivity() {
 
   section.reset();
   CLIPPINGS.unload();
+  // Prune before any read-folder move: the move then carries a slim cache dir,
+  // and the FB2 synthetic-epub removal knows to stay out of the move's way.
+  if (pendingFinishedCacheClear && epub) {
+    pruneFinishedBookCache();
+  }
   if (pendingReadFolderMove && epub) {
     const std::string srcPath = epub->getPath();
     const std::string oldCachePath = epub->getCachePath();
@@ -249,6 +254,47 @@ EpubReaderActivity::~EpubReaderActivity() {
     moveFinishedBookToReadFolder(srcPath, dstPath, oldCachePath);
   } else {
     epub.reset();
+  }
+}
+
+void EpubReaderActivity::pruneFinishedBookCache() {
+  const std::string cachePath = epub->getCachePath();
+  // Derived content goes; the identity of a finished book stays: book.bin
+  // (metadata — the home badge and the 100% itself load through it),
+  // progress.bin, css_rules.cache, and all cover art (thumb_* for the home
+  // grid, cover* for the sleep screen).
+  Storage.removeDir((cachePath + "/sections").c_str());
+  Storage.removeDir((cachePath + "/html").c_str());
+  {
+    auto dir = Storage.open(cachePath.c_str());
+    if (dir && dir.isDirectory()) {
+      char name[64];
+      // Collect first: removing entries while iterating a FAT dir can skip
+      // the entry after the removed one.
+      std::vector<std::string> doomed;
+      for (auto f = dir.openNextFile(); f; f = dir.openNextFile()) {
+        if (f.isDirectory()) continue;
+        f.getName(name, sizeof(name));
+        if (name[0] == '\0') continue;
+        const std::string n = name;
+        if (n.rfind("thumb_", 0) == 0 || n.rfind("cover", 0) == 0) continue;
+        if (n == "book.bin" || n == "progress.bin" || n == "css_rules.cache") continue;
+        doomed.push_back(cachePath + "/" + n);
+      }
+      dir.close();
+      for (const auto& p : doomed) {
+        Storage.remove(p.c_str());
+      }
+      LOG_INF("ERS", "Pruned finished-book cache: %s (%u files, +sections/html)", cachePath.c_str(),
+              static_cast<unsigned>(doomed.size()));
+    }
+  }
+  // The FB2 synthetic EPUB is the biggest artifact (MBs) but costs a full
+  // reconversion on reopen — it needs its own toggle, and it must survive
+  // when the read-folder move is about to relocate the book.
+  if (SETTINGS.clearFinishedBookCacheFb2 && !pendingReadFolderMove && FsHelpers::hasFb2Extension(bookPath)) {
+    LOG_INF("ERS", "Removing synthetic FB2 epub: %s", epub->getPath().c_str());
+    Storage.remove(epub->getPath().c_str());
   }
 }
 
@@ -855,8 +901,13 @@ void EpubReaderActivity::loop() {
 
   if (atEndOfBook) {
     pendingReadFolderMove = SETTINGS.moveFinishedToReadFolder && !isInReadFolder(epub->getPath());
+    // Same trigger as the read-folder move: arms on reaching the end screen,
+    // disarms when the reader pages back into the book. Also arms on opening
+    // an already-finished book, so toggling the setting on cleans past reads.
+    pendingFinishedCacheClear = SETTINGS.clearFinishedBookCache;
   } else {
     pendingReadFolderMove = false;
+    pendingFinishedCacheClear = false;
   }
 
   const auto touch =
@@ -1576,6 +1627,23 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
     }
     case EpubReaderMenuActivity::MenuAction::SYNC: {
       launchKOReaderSync();
+      break;
+    }
+    case EpubReaderMenuActivity::MenuAction::MARK_AS_READ: {
+      {
+        RenderLock lock;
+        // Jump to the same "past the last spine item" state a natural finish
+        // ends in: the loop's atEndOfBook block then applies every
+        // finished-book behavior (recents, read-folder move, cache clear),
+        // and the repaint lands on the end-of-book screen.
+        if (epub && currentSpineIndex < epub->getSpineItemsCount()) {
+          currentSpineIndex = epub->getSpineItemsCount();
+          nextPageNumber = 0;
+          if (!saveProgress(currentSpineIndex, 0, 0)) {
+            LOG_ERR("ERS", "Failed to save mark-as-read progress");
+          }
+        }
+      }
       break;
     }
     case EpubReaderMenuActivity::MenuAction::BOOKMARKS: {
