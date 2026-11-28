@@ -76,12 +76,14 @@ void ReadingStatsActivity::onEnter() {
   formatDuration(summary.weekSeconds, value, sizeof(value));
   addSummaryRow(tr(STR_STATS_LAST_7_DAYS));
 
+  // Newest day first: the current day is the row the reader most likely
+  // opens the screen for, so it sits on top.
   bool firstDay = true;
-  for (const auto& day : summary.days) {
+  for (auto it = summary.days.rbegin(); it != summary.days.rend(); ++it) {
     char label[8];
-    formatDay(day.dayIndex, label, sizeof(label));
-    if (day.seconds > 0) {
-      formatDuration(day.seconds, value, sizeof(value));
+    formatDay(it->dayIndex, label, sizeof(label));
+    if (it->seconds > 0) {
+      formatDuration(it->seconds, value, sizeof(value));
     } else {
       value[0] = '-';
       value[1] = '\0';

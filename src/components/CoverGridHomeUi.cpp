@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <ctime>
 #include <utility>
 
 #include "MappedInputManager.h"
@@ -83,7 +84,16 @@ void CoverGridHomeUi::onAction(const fui::ActionEvent& event, void* user) {
 int CoverGridHomeUi::selectedAction(const MappedInputManager& input) {
   pending = -1;
   const auto touch = routeTouch(input);
-  return touch.snap.touchReleased ? pending : -1;
+  if (!touch.snap.touchReleased) return -1;
+  if (pending >= 0) return pending;
+  // The dashboard cards band has no interaction-table entry (custom draw):
+  // hit-test it here — a tap opens the reading stats screen.
+  if (dashboardLayout && dashCardsRect.width > 0 && touch.snap.touchX >= dashCardsRect.x &&
+      touch.snap.touchX < dashCardsRect.x + dashCardsRect.width && touch.snap.touchY >= dashCardsRect.y &&
+      touch.snap.touchY < dashCardsRect.y + dashCardsRect.height) {
+    return ACTION_OPEN_STATS;
+  }
+  return -1;
 }
 
 void CoverGridHomeUi::screenFn(UiScreen& screen, void* user) { static_cast<CoverGridHomeUi*>(user)->draw(screen); }
@@ -146,7 +156,10 @@ void CoverGridHomeUi::draw(UiScreen& screen) {
     dashBadgeStyle.align = fui::TextAlign::Center;
     dashBadgeStyleValid = true;
     if (!coverPercentsLoaded) loadCoverPercents();  // normally done eagerly in onEnter
-    drawDashboardCards(screen, screen.takeTop(std::min<int>(body.height * 2 / 5, 175), theme.spaceSm));
+    // The cards band is also the tap zone that opens the reading stats
+    // (hit-tested in selectedAction — it has no interaction-table entry).
+    dashCardsRect = screen.takeTop(std::min<int>(body.height * 2 / 5, 175), theme.spaceSm);
+    drawDashboardCards(screen, dashCardsRect);
     const int coverRowHeight = std::max(1, (screen.body().height - theme.spaceSm) / 2);
     drawCurrent(screen, screen.takeTop(std::max<int>(coverRowHeight + 24, screen.body().height / 3), theme.spaceSm),
                 coverRowHeight);
@@ -300,7 +313,27 @@ void CoverGridHomeUi::drawDashboardCards(UiScreen& screen, freeink::ui::Rect rec
     screen.target().text(r, label, style);
   };
   const int16_t labelH = screen.target().lineHeight(screen.theme().smallText.font);
-  drawLabel(rect.x + 8, rect.y + 6, tr(STR_DASH_THIS_MONTH));
+  // The calendar card is titled by the month it shows ("November 2026"),
+  // derived from the 1st's day index: gmtime(dayIndex * 86400) is its local
+  // date, the same math the stats screen's day labels use. The generic title
+  // remains the fallback while there is no stats data.
+  char monthName[32];
+  const char* monthLabel = tr(STR_DASH_THIS_MONTH);
+  if (stats && !stats->monthDays.empty()) {
+    static constexpr StrId MONTHS[] = {
+        StrId::STR_MONTH_JANUARY, StrId::STR_MONTH_FEBRUARY, StrId::STR_MONTH_MARCH,    StrId::STR_MONTH_APRIL,
+        StrId::STR_MONTH_MAY,     StrId::STR_MONTH_JUNE,     StrId::STR_MONTH_JULY,     StrId::STR_MONTH_AUGUST,
+        StrId::STR_MONTH_SEPTEMBER, StrId::STR_MONTH_OCTOBER, StrId::STR_MONTH_NOVEMBER, StrId::STR_MONTH_DECEMBER,
+    };
+    const time_t first = static_cast<time_t>(stats->monthDays.front().dayIndex) * 86400;
+    struct tm tm {};
+    gmtime_r(&first, &tm);
+    // tr() is a macro that prefixes StrId::, so a runtime-indexed id goes
+    // through get() directly.
+    snprintf(monthName, sizeof(monthName), "%s %d", I18n::getInstance().get(MONTHS[tm.tm_mon]), tm.tm_year + 1900);
+    monthLabel = monthName;
+  }
+  drawLabel(rect.x + 8, rect.y + 6, monthLabel);
   // Date instead of "Today": it names the day the card's minutes belong to —
   // and makes a drifted clock visible right on the dashboard.
   drawLabel(split + 8, rect.y + 6, todayLabelText[0] != '\0' ? todayLabelText : tr(STR_DASH_TODAY));
@@ -316,7 +349,11 @@ void CoverGridHomeUi::drawDashboardCards(UiScreen& screen, freeink::ui::Rect rec
   const int16_t calX = rect.x + 10;
   const int16_t calW = split - rect.x - 20;
   const int cellW = calW / 7;
-  const int cellH = std::max(14, (rect.height - labelH - 20) / 6);
+  // Rows needed: a 31-day month starting Sunday (Monday-first) needs 7 —
+  // dividing by a fixed 6 would push the last row below the card frame.
+  // Normal months keep the historical 6-row sizing; only 7-row months shrink.
+  const int rows = (leading + monthLen + 6) / 7;
+  const int cellH = std::max(10, (rect.height - labelH - 20) / std::max(rows, 6));
   const int16_t gridY = rect.y + labelH + 14;
   for (int d = 0; d < monthLen; d++) {
     const int cellIndex = leading + d;

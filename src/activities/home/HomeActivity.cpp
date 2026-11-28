@@ -456,6 +456,10 @@ void HomeActivity::loop() {
 
   if (coverGridUi) {
     const int touched = coverGridUi->selectedAction(mappedInput);
+    if (touched == CoverGridHomeUi::ACTION_OPEN_STATS) {
+      onReadingStatsOpen();
+      return;
+    }
     if (touched >= 0 && touched < menuCount) {
       selectorIndex = touched;
       activateSelection();

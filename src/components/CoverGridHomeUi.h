@@ -19,6 +19,9 @@ class CoverGridHomeUi final : public UiAppHost {
   static constexpr int GRID_ROWS = 2;
   static constexpr int MAX_BOOKS = 1 + GRID_COLUMNS * GRID_ROWS;
   static_assert(MAX_BOOKS <= HomeCoverCache::MAX_COVERS);
+  // selectedAction() return values are >= 0 for books/tabs; this negative
+  // sentinel reports a tap on the dashboard cards band (opens reading stats).
+  static constexpr int ACTION_OPEN_STATS = -2;
   explicit CoverGridHomeUi(GfxRenderer& renderer);
   void begin(const std::vector<RecentBook>& books, bool hasOpds, bool hasContinueReading);
   void refreshCoverPaths();
@@ -76,6 +79,7 @@ class CoverGridHomeUi final : public UiAppHost {
   char progressText[12]{};
   char todayLabelText[16]{};  // DD.MM.YYYY of the loaded summary's local day
   bool dashboardLayout = false;
+  freeink::ui::Rect dashCardsRect{};  // dashboard cards band; tap opens stats
   const ReadingStatsSummary* stats = nullptr;
   // Component styles and interaction tables stay off the render task's stack.
   freeink::ui::BookCardProps card;
