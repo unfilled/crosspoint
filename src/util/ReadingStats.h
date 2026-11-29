@@ -101,8 +101,9 @@ class ReadingStatsStore {
     return instance;
   }
 
-  // Appends one session (stream-rewrite via temp file; the store has no
-  // append-mode open in the HAL).
+  // Appends one session. Fast path appends the record at the tail (raw SdFat
+  // oflags via open(); the tail is scanned and a torn record truncated first);
+  // a foreign or corrupt store falls back to a full stream-rewrite.
   bool addSession(const std::string& bookPath, int64_t startEpoch, uint32_t durationSec, uint16_t startProgressBp,
                   uint16_t endProgressBp);
   // Re-point rows after a book rename (called from the file browser).

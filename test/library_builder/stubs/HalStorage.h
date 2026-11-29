@@ -101,6 +101,9 @@ class HalFile {
   std::shared_ptr<fake::Node> node;
   std::string path;
   size_t pos = 0;
+  // SdFat O_APPEND semantics: every write lands at EOF no matter how the
+  // position was seeked in between (O_AT_END only sets the initial pos).
+  bool append = false;
 
   explicit operator bool() const { return bool(node); }
   bool isOpen() const { return bool(node); }
@@ -186,6 +189,7 @@ class HalFile {
       size = std::min(size, static_cast<size_t>(fake::shortWrite));
       fake::shortWrite = -1;
     }
+    if (append) pos = node->bytes.size();
     node->bytes.resize(std::max(node->bytes.size(), pos + size));
     std::memcpy(node->bytes.data() + pos, data, size);
     pos += size;
@@ -221,6 +225,7 @@ class HalStorage {
     auto file = open(path);
     if (file && (flags & O_TRUNC)) file.node->bytes.clear();
     if (file && (flags & (O_APPEND | O_AT_END))) file.pos = file.node->bytes.size();
+    if (file) file.append = (flags & O_APPEND) != 0;
     return file;
   }
   bool openFileForRead(const char* module, const std::string& path, HalFile& file) {

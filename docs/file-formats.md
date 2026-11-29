@@ -755,7 +755,9 @@ Records: 20-byte fixed part + path bytes, all little-endian:
 [pathLen bytes]       book path, UTF-8, no terminator
 ```
 
-The HAL has no append-mode open, so every append or rename is a stream-rewrite
-through a sibling `.tmp` file; a torn tail record (power loss mid-rewrite) is
-dropped on read, earlier records survive. Book renames re-point stored paths;
-deleting a book keeps its history rows.
+Sessions are appended at the tail (raw SdFat `O_APPEND` via
+`HalStorage::open`); before appending, the tail is scanned and a torn record
+(power loss mid-flush) is truncated so later records never get stranded behind
+it. Book renames re-point stored paths through a full stream-rewrite, which is
+also the fallback for a foreign or corrupt store; deleting a book keeps its
+history rows.

@@ -44,10 +44,11 @@ uint64_t getU64(const uint8_t* p) {
   return v;
 }
 
-void writeHeader(HalFile& out) {
+// Writes the store header; false when the write itself failed.
+bool writeHeader(HalFile& out) {
   uint8_t header[HEADER_BYTES] = {'R', 'S', 'B', '1', 0, 0, 0, 0};
   putU32(header + 4, FORMAT_VERSION);
-  out.write(header, sizeof(header));
+  return out.write(header, sizeof(header)) == sizeof(header);
 }
 
 // Serializes one record; returns false when the path is over the on-disk cap.
@@ -88,10 +89,11 @@ bool headerLooksValid(HalFile& in) {
   return std::memcmp(header, "RSB1", 4) == 0 && getU32(header + 4) == FORMAT_VERSION;
 }
 
-// The HAL has no append-mode open, so every mutation is a stream-rewrite
-// through a temp file (one 20 B + path buffer live at a time). Flushes are
-// rare (reader exit / sleep), so the copy cost is irrelevant. `append` is
-// written after the copied records; renameFrom/renameTo re-point a book path.
+// Full stream-rewrite through a temp file (one 20 B + path buffer live at a
+// time). Used by updatePath and as the addSession fallback for a foreign or
+// corrupt store; stopping at the first unreadable record also drops a torn
+// tail. `append` is written after the copied records; renameFrom/renameTo
+// re-point a book path.
 bool rewriteStore(const ReadingSessionRecord* append, const char* renameFrom, const char* renameTo) {
   HalFile in;
   const bool haveOld = Storage.openFileForRead("STATS", STATS_PATH, in);
@@ -101,8 +103,7 @@ bool rewriteStore(const ReadingSessionRecord* append, const char* renameFrom, co
     if (in) in.close();
     return false;
   }
-  bool ok = true;
-  writeHeader(out);
+  bool ok = writeHeader(out);
   if (haveOld) {
     if (!headerLooksValid(in)) {
       LOG_ERR("STATS", "unknown store format, starting fresh");
@@ -236,6 +237,34 @@ bool ReadingStatsStore::addSession(const std::string& bookPath, const int64_t st
                                    const uint16_t startProgressBp, const uint16_t endProgressBp) {
   if (bookPath.empty() || startEpoch <= 0 || durationSec == 0) return false;
   const ReadingSessionRecord rec{startEpoch, durationSec, startProgressBp, endProgressBp, bookPath};
+
+  // Fast path: append one record at the tail instead of rewriting the store.
+  // The HAL has no append helper, but open() passes raw SdFat oflags through
+  // and O_APPEND lands every write at EOF regardless of intermediate seeks.
+  // The tail is validated first: a power cut mid-flush can leave a torn
+  // record, and anything appended after it would be unreachable to the reader
+  // (it stops at the first bad record), so a torn tail is truncated before
+  // appending. The scan only reads — cheap and wear-free, unlike a rewrite.
+  HalFile out = Storage.open(STATS_PATH, O_RDWR | O_CREAT | O_APPEND);
+  if (out) {
+    const size_t size = out.size();
+    bool usable;
+    if (size == 0) {
+      usable = writeHeader(out);
+    } else if (size >= HEADER_BYTES && out.seekSet(0) && headerLooksValid(out)) {
+      size_t validEnd = HEADER_BYTES;
+      ReadingSessionRecord cur;
+      while (readRecord(out, cur)) validEnd = out.position();
+      usable = validEnd == size || out.truncate(validEnd);
+    } else {
+      usable = false;  // short or foreign file: rebuilt by the rewrite below
+    }
+    if (usable) {
+      // A successful append must not be rewritten: the record would duplicate.
+      if (writeRecord(out, rec)) return out.close();
+    }
+    out.close();
+  }
   return rewriteStore(&rec, nullptr, nullptr);
 }
 

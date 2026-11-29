@@ -2,6 +2,8 @@
 
 #include <HalStorage.h>
 
+#include <algorithm>
+
 #include "ReadingStats.h"
 
 namespace {
@@ -231,11 +233,52 @@ TEST_F(StoreTest, TornTailRecordIsDropped) {
   ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
   EXPECT_EQ(s.sessions, 0u);
 
-  // The store recovers: a new append rewrites from scratch-less state.
+  // The store recovers: the next append truncates the torn tail first, so the
+  // new record never gets stranded behind unreadable bytes.
   ASSERT_TRUE(store.addSession("/b.epub", NOW - 30, 60, 0, 100));
   ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
   EXPECT_EQ(s.sessions, 1u);
   EXPECT_EQ(s.totalSeconds, 60u);
+  // Nothing but the header and the one clean record remains.
+  const auto& healed = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
+  EXPECT_EQ(healed.size(), 8u + 20u + 7u);
+}
+
+TEST_F(StoreTest, AppendKeepsExistingBytesAndGrowsByOneRecord) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/a.epub", NOW - 60, 120, 0, 100));
+  const auto before = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
+
+  ASSERT_TRUE(store.addSession("/b.epub", NOW - 30, 60, 100, 200));
+
+  const auto& after = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
+  // Grew by exactly one record (20 fixed + path bytes); the previous bytes
+  // are untouched — a true append, not a full-file rewrite.
+  ASSERT_EQ(after.size(), before.size() + 20u + 7u);
+  EXPECT_TRUE(std::equal(before.begin(), before.end(), after.begin()));
+}
+
+TEST_F(StoreTest, FailedAppendWriteFallsBackToRewrite) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/a.epub", NOW - 60, 120, 0, 100));
+  fake::failWritePath = "/.crosspoint/reading_stats.bin";  // one-shot
+
+  ASSERT_TRUE(store.addSession("/b.epub", NOW - 30, 60, 100, 200));
+
+  ReadingStatsSummary s;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+  EXPECT_EQ(s.sessions, 2u);
+  EXPECT_EQ(s.totalSeconds, 180u);
+}
+
+TEST_F(StoreTest, ShortGarbageFileStartsFreshOnAppend) {
+  fake::add("/.crosspoint/reading_stats.bin", "bad");  // shorter than the header
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/a.epub", NOW - 60, 120, 0, 100));
+
+  ReadingStatsSummary s;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+  EXPECT_EQ(s.sessions, 1u);
 }
 
 TEST_F(StoreTest, GarbageFileStartsFreshOnAppend) {
