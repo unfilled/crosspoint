@@ -281,6 +281,44 @@ TEST_F(StoreTest, ShortGarbageFileStartsFreshOnAppend) {
   EXPECT_EQ(s.sessions, 1u);
 }
 
+TEST_F(StoreTest, LoadCompactsMergedDayBookRows) {
+  auto& store = ReadingStatsStore::getInstance();
+  // 100 local days x 2 sessions of the same book: 200 records, half redundant.
+  for (int d = 0; d < 100; ++d) {
+    ASSERT_TRUE(store.addSession("/a.epub", NOW - d * DAY, 120, 0, 100));
+    ASSERT_TRUE(store.addSession("/a.epub", NOW - d * DAY - 3600, 60, 100, 200));
+  }
+
+  ReadingStatsSummary s;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+  // Past the threshold with >=25% savings: the store was rewritten merged,
+  // and the summary reflects it (session count included). Totals survive.
+  EXPECT_EQ(s.sessions, 100u);
+  EXPECT_EQ(s.totalSeconds, 100u * 180u);
+  const auto& bytes = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
+  EXPECT_EQ(bytes.size(), 8u + 100u * (20u + 7u));
+
+  // A second load sees the already-compacted store, same numbers.
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+  EXPECT_EQ(s.sessions, 100u);
+  EXPECT_EQ(s.totalSeconds, 100u * 180u);
+}
+
+TEST_F(StoreTest, LoadSkipsCompactionWhenNothingMerges) {
+  auto& store = ReadingStatsStore::getInstance();
+  // 160 sessions, one per local day: past the record threshold but nothing
+  // to merge, so the store must stay untouched.
+  for (int d = 0; d < 160; ++d) {
+    ASSERT_TRUE(store.addSession("/a.epub", NOW - d * DAY, 60, 0, 100));
+  }
+  const auto before = fake::files["/.crosspoint/reading_stats.bin"]->bytes.size();
+
+  ReadingStatsSummary s;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+  EXPECT_EQ(s.sessions, 160u);
+  EXPECT_EQ(fake::files["/.crosspoint/reading_stats.bin"]->bytes.size(), before);
+}
+
 TEST_F(StoreTest, GarbageFileStartsFreshOnAppend) {
   fake::add("/.crosspoint/reading_stats.bin", "not a stats file at all");
   auto& store = ReadingStatsStore::getInstance();

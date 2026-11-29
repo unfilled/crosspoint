@@ -1,13 +1,16 @@
 #pragma once
 
-// Reading statistics: a small append-only store of completed reading sessions
+// Reading statistics: a small append-fast store of completed reading sessions
 // plus the aggregation behind the stats screen.
 //
 // Sessions are recorded from ReaderActivity::flushReaderSession() (the same
 // place that feeds the plugin event), so only "emit-worthy" sessions land
 // here: wall-clock time was trusted and at least ~10 s of reading time
 // accumulated. Page-level granularity stays inside ReaderSession; this store
-// keeps one row per flush (reader exit / sleep).
+// keeps one row per flush (reader exit / sleep). loadSummary self-compacts:
+// past a size threshold, sessions of the same book and local day merge into
+// one row — every aggregated figure is a per-(day, book) sum and survives,
+// only the raw session count shrinks.
 //
 // File format (docs/file-formats.md): /.crosspoint/reading_stats.bin
 //   header  8 bytes: "RSB1" + u32 version (little-endian)

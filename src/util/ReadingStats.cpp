@@ -134,6 +134,68 @@ bool rewriteStore(const ReadingSessionRecord* append, const char* renameFrom, co
   return true;
 }
 
+// Writes `records` as the whole store via the temp+rename dance.
+bool writeStoreRecords(const std::vector<ReadingSessionRecord>& records) {
+  HalFile out;
+  if (!Storage.openFileForWrite("STATS", STATS_TMP_PATH, out)) {
+    LOG_ERR("STATS", "cannot open temp store");
+    return false;
+  }
+  bool ok = writeHeader(out);
+  for (const auto& rec : records) {
+    if (ok && !writeRecord(out, rec)) ok = false;
+  }
+  out.close();
+  if (!ok) {
+    Storage.remove(STATS_TMP_PATH);
+    return false;
+  }
+  Storage.remove(STATS_PATH);
+  if (!Storage.rename(STATS_TMP_PATH, STATS_PATH)) {
+    LOG_ERR("STATS", "cannot replace store");
+    Storage.remove(STATS_TMP_PATH);
+    return false;
+  }
+  return true;
+}
+
+// Compaction trigger: the store must be past this many records, and merging
+// must remove at least a quarter of them.
+constexpr size_t COMPACT_MIN_RECORDS = 150;
+constexpr size_t COMPACT_SAVINGS_DIV = 4;
+
+// Merges sessions of the same book on the same local day into one record
+// (summed duration; first start / last end progress; first-occurrence order).
+// Every aggregated figure — day buckets, week/month, streak, per-book totals —
+// is a per-(day, book) sum, so the summary is identical except the session
+// count. On success `records` is replaced with the merged set so the caller
+// aggregates exactly what the file now holds.
+bool compactStore(std::vector<ReadingSessionRecord>& records, const int32_t tzOffsetSec) {
+  if (records.size() <= COMPACT_MIN_RECORDS) return false;
+
+  std::vector<ReadingSessionRecord> merged;
+  std::map<std::pair<int32_t, std::string>, size_t> index;  // (day, path) -> merged row
+  for (const auto& rec : records) {
+    const auto key = std::make_pair(readingStatsLocalDayIndex(rec.startEpoch, tzOffsetSec), rec.bookPath);
+    const auto [it, inserted] = index.emplace(key, merged.size());
+    if (inserted) {
+      merged.push_back(rec);
+    } else {
+      auto& row = merged[it->second];
+      row.durationSec += rec.durationSec;
+      row.endProgressBp = rec.endProgressBp;
+    }
+  }
+
+  if (merged.size() > records.size() - records.size() / COMPACT_SAVINGS_DIV) return false;
+
+  if (!writeStoreRecords(merged)) return false;
+  LOG_DBG("STATS", "compacted store: %u -> %u records", static_cast<unsigned>(records.size()),
+          static_cast<unsigned>(merged.size()));
+  records.swap(merged);
+  return true;
+}
+
 int32_t localDayIndex(const int64_t epoch, const int32_t tzOffsetSec) {
   return readingStatsLocalDayIndex(epoch, tzOffsetSec);
 }
@@ -286,6 +348,11 @@ bool ReadingStatsStore::loadSummary(const int64_t nowEpoch, const int32_t tzOffs
     LOG_ERR("STATS", "unknown store format, ignoring");
   }
   in.close();
+  // Bounded store: merge per-(day, book) rows once the file is large and at
+  // least a quarter of it would merge away. On success `records` becomes the
+  // merged set, so the summary matches the rewritten file (session count
+  // included).
+  compactStore(records, tzOffsetSec);
   out = aggregateReadingStats(records, nowEpoch, tzOffsetSec);
   return true;
 }

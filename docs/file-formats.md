@@ -761,3 +761,9 @@ Sessions are appended at the tail (raw SdFat `O_APPEND` via
 it. Book renames re-point stored paths through a full stream-rewrite, which is
 also the fallback for a foreign or corrupt store; deleting a book keeps its
 history rows.
+
+Self-compaction: `loadSummary` merges sessions of the same book on the same
+local day into one record (summed duration, first start / last end progress)
+once the store exceeds 150 records and merging would remove at least a
+quarter. Every aggregated figure is a per-(day, book) sum and survives
+unchanged; only the raw session count shrinks to the merged row count.
