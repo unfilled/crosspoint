@@ -104,13 +104,14 @@ void HomeActivity::fillCoverGridFromLibrary() {
 namespace {
 // FB2 books are read through the synthetic EPUB in the fb2 cache; the source
 // file is XML, not a ZIP, so cover tooling must resolve the conversion first.
-// Cache hit for any book the reader has opened (recents always qualify).
-// Never converts here: after a cache wipe, converting every recent book on the
-// home screen would freeze it for the whole batch — a missing cover is fine
-// until the book itself is opened.
+// Keyed off the EXPECTED synthetic path (no existence check): a finished-book
+// prune may delete the conversion while its kept thumbs still answer for the
+// cover. Never converts here: after a cache wipe, converting every recent book
+// on the home screen would freeze it for the whole batch — a missing cover is
+// fine until the book itself is opened.
 std::string coverContentPath(const std::string& bookPath) {
   if (!FsHelpers::hasFb2Extension(bookPath)) return bookPath;
-  return Fb2::cachedEpub(bookPath, "/.crosspoint");
+  return Fb2::expectedEpubPath(bookPath, "/.crosspoint");
 }
 }  // namespace
 
@@ -156,6 +157,13 @@ void HomeActivity::loadGridCover(RecentBook& book, int height, bool& showingLoad
     }
     book.coverBmpPath = epub->getThumbBmpPath();
     if (Storage.exists(epub->getThumbBmpPath(height).c_str())) return;
+    // A never-converted or pruned FB2 has no source to render a thumb from.
+    // Trying would fail under a Loading popup on every home visit — and the
+    // negative marker can't persist either, since the cache dir doesn't exist.
+    if (!Storage.exists(contentPath.c_str())) {
+      book.coverBmpPath.clear();
+      return;
+    }
     if (!showingLoading) {
       showingLoading = true;
       popupRect = GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
@@ -217,6 +225,12 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
         if (FsHelpers::hasReflowableBookExtension(book.path)) {
           const std::string contentPath = coverContentPath(book.path);
           if (contentPath.empty()) {
+            RECENT_BOOKS.updateBook(book.path, book.title, book.author, "");
+            book.coverBmpPath = "";
+          } else if (!Storage.exists(contentPath.c_str())) {
+            // Never-converted or pruned FB2: no source to render a thumb from,
+            // and no cache dir for a negative marker — skip silently or every
+            // home visit would retry under a Loading popup.
             RECENT_BOOKS.updateBook(book.path, book.title, book.author, "");
             book.coverBmpPath = "";
           } else {

@@ -21,8 +21,11 @@ class Fb2 {
                                 std::string* error = nullptr,
                                 void (*progress)(void* ctx, uint8_t pct) = nullptr, void* progressCtx = nullptr);
 
-  // Path of the already-converted synthetic EPUB, or "" when it is not cached.
-  // Never converts: callers that must not block (home covers after a cache
-  // wipe) use this and simply live without a cover until the book is opened.
-  static std::string cachedEpub(const std::string& fb2Path, const std::string& cacheRoot);
+  // The would-be synthetic EPUB path for the current source fingerprint,
+  // WITHOUT an existence check. After a finished-book cache prune the
+  // conversion itself may be gone while its Epub-side cache (progress,
+  // covers, metadata) still answers for the book — cache-only lookups
+  // (badge, home cover, sleep cover) must key off the expected path, not
+  // the file.
+  static std::string expectedEpubPath(const std::string& fb2Path, const std::string& cacheRoot);
 };

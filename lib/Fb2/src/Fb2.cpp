@@ -14,7 +14,7 @@ std::string Fb2::cacheDirFor(const std::string& fb2Path, const std::string& cach
   return cacheRoot + "/fb2_" + std::to_string(std::hash<std::string>{}(fb2Path));
 }
 
-std::string Fb2::cachedEpub(const std::string& fb2Path, const std::string& cacheRoot) {
+std::string Fb2::expectedEpubPath(const std::string& fb2Path, const std::string& cacheRoot) {
   HalFile f;
   if (!Storage.openFileForRead("FB2", fb2Path, f)) return "";
   const size_t srcSize = f.size();
@@ -23,8 +23,7 @@ std::string Fb2::cachedEpub(const std::string& fb2Path, const std::string& cache
 
   char file[40];
   snprintf(file, sizeof(file), "book_%u_%u.epub", (unsigned)srcSize, (unsigned)mtime);
-  const std::string target = cacheDirFor(fb2Path, cacheRoot) + "/" + file;
-  return Storage.exists(target.c_str()) ? target : std::string();
+  return cacheDirFor(fb2Path, cacheRoot) + "/" + file;
 }
 
 std::string Fb2::ensureEpub(const std::string& fb2Path, const std::string& cacheRoot, std::string* error,

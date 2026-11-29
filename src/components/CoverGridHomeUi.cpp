@@ -495,10 +495,15 @@ bool CoverGridHomeUi::paintFramedCover(fui::DrawTarget& target, fui::Rect rect, 
   // card (index 0) carries its progress in the text and gets no badge.
   if (dashboardLayout && index > 0 && index <= GRID_COLUMNS && dashBadgeStyleValid &&
       coverBadgeText[index - 1][0] != '\0') {
-    constexpr int16_t BADGE_W = 44;
-    constexpr int16_t BADGE_H = 18;
-    const fui::Rect badge{static_cast<int16_t>(rect.x + rect.width - BADGE_W - 2),
-                          static_cast<int16_t>(rect.y + 2), BADGE_W, BADGE_H};
+    // Size the plate to its text: the fixed 44x18 clipped "100%" down to
+    // "10…" and pressed the digits against the top and bottom edges. Anchored
+    // at the top-right corner, so growth extends left and down.
+    constexpr int16_t BADGE_MIN_W = 44;
+    const int16_t textW = target.measureText(dashBadgeStyle.font, coverBadgeText[index - 1], dashBadgeStyle).width;
+    const int16_t badgeW = std::max<int16_t>(BADGE_MIN_W, textW + 12);  // 6px side padding
+    const int16_t badgeH = target.lineHeight(dashBadgeStyle.font) + 4;
+    const fui::Rect badge{static_cast<int16_t>(rect.x + rect.width - badgeW - 2),
+                          static_cast<int16_t>(rect.y + 2), badgeW, badgeH};
     target.fill(badge, fui::Paint::solid(fui::Color::White));
     target.text(badge, coverBadgeText[index - 1], dashBadgeStyle);
   }

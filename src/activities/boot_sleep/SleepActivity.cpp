@@ -954,16 +954,19 @@ void SleepActivity::renderCoverSleepScreen() const {
 
     coverBmpPath = lastXtc.getCoverBmpPath();
   } else if (FsHelpers::hasFb2Extension(APP_STATE.openEpubPath)) {
-    // Handle FB2: reuse (or build) the synthetic EPUB from the reader cache.
-    const std::string synthetic = Fb2::ensureEpub(APP_STATE.openEpubPath, "/.crosspoint");
+    // Handle FB2: key off the EXPECTED synthetic EPUB path (no existence
+    // check). A finished-book prune may delete the conversion while its cache
+    // (book.bin + cover BMP) still answers for the sleep cover. Cache-only
+    // load: never builds, never converts at sleep time.
+    const std::string synthetic = Fb2::expectedEpubPath(APP_STATE.openEpubPath, "/.crosspoint");
     if (synthetic.empty()) {
-      LOG_ERR("SLP", "FB2 conversion failed for sleep cover");
+      LOG_DBG("SLP", "No cached synthetic EPUB for sleep cover");
       return (this->*renderNoCoverSleepScreen)();
     }
     Epub lastEpub(synthetic, "/.crosspoint");
-    // Skip loading css since we only need metadata here
-    if (!lastEpub.load(true, true)) {
-      LOG_ERR("SLP", "Failed to load last book");
+    // Skip building and css: metadata cache + cached cover BMP are enough.
+    if (!lastEpub.load(false, true)) {
+      LOG_DBG("SLP", "No cached metadata for sleep cover");
       return (this->*renderNoCoverSleepScreen)();
     }
 
