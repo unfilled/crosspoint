@@ -133,6 +133,18 @@ TEST(ReadingStatsAggregate, MonthGridBucketsTodaySessions) {
   EXPECT_EQ(others, 0u);
 }
 
+TEST(ReadingStatsAggregate, MonthGridSeesRecordsOlderThan14Days) {
+  // Local date at NOW is the 15th, so at NOW+DAY it is the 16th: a record
+  // 15 days back lands on the 1st of the SAME month — outside the 14-day
+  // summary window but still on the calendar grid (a long streak would
+  // otherwise show empty cells for those days).
+  const int64_t now = NOW + DAY;
+  const auto s = aggregateReadingStats({rec("/a.epub", now - 15 * DAY, 300)}, now, TZ);
+  ASSERT_FALSE(s.monthDays.empty());
+  EXPECT_EQ(s.monthDays.front().dayIndex, dayOf(now) - 15);
+  EXPECT_EQ(s.monthDays.front().seconds, 300u);
+}
+
 TEST(ReadingStatsAggregate, StreakCountsConsecutiveReadingDays) {
   const int32_t today = dayOf(NOW);
   std::vector<ReadingSessionRecord> records;

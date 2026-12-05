@@ -246,6 +246,15 @@ ReadingStatsSummary aggregateReadingStats(const std::vector<ReadingSessionRecord
 
     const int32_t day = localDayIndex(rec.startEpoch, tzOffsetSec);
     const int age = today - day;
+    // The month grid is month-scoped, not 14-day-scoped: it must see records
+    // older than the summary window or a long streak shows empty cells for
+    // month days beyond day 14 back.
+    for (auto& md : summary.monthDays) {
+      if (md.dayIndex == day) {
+        md.seconds += rec.durationSec;
+        break;
+      }
+    }
     if (age < 0 || age >= DAY_COUNT) continue;
     summary.days[DAY_COUNT - 1 - age].seconds += rec.durationSec;
     if (age == 0) {
@@ -253,12 +262,6 @@ ReadingStatsSummary aggregateReadingStats(const std::vector<ReadingSessionRecord
       todayByBook[rec.bookPath] += rec.durationSec;
     }
     if (age < 7) summary.weekSeconds += rec.durationSec;
-    for (auto& md : summary.monthDays) {
-      if (md.dayIndex == day) {
-        md.seconds += rec.durationSec;
-        break;
-      }
-    }
   }
 
   // Streak: consecutive local days with reading, counting back from today;
