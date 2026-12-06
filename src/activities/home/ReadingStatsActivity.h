@@ -28,7 +28,8 @@ class ReadingStatsActivity final : public UiListActivity {
 
   int listCount() const override { return static_cast<int>(rows.size()); }
   void buildScreen(UiScreen& screen) override;
-  void activateIndex(int) override {}  // informational rows only
+  // Row 0 is the history link; every other row is informational.
+  void activateIndex(int index) override;
   const char* headerTitle() const override;
   static void provideRow(void* ctx, uint16_t index, freeink::ui::ListItem& item);
 };
