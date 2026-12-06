@@ -295,33 +295,40 @@ TEST_F(StoreTest, ShortGarbageFileStartsFreshOnAppend) {
 
 TEST_F(StoreTest, LoadCompactsMergedDayBookRows) {
   auto& store = ReadingStatsStore::getInstance();
-  // 100 local days x 2 sessions of the same book: 200 records, half redundant.
-  for (int d = 0; d < 100; ++d) {
-    ASSERT_TRUE(store.addSession("/a.epub", NOW - d * DAY, 120, 0, 100));
-    ASSERT_TRUE(store.addSession("/a.epub", NOW - d * DAY - 3600, 60, 100, 200));
+  // 40 local days x 4 sessions of the same book: 160 records, 3/4 redundant.
+  // The window stays inside the current + previous month so the rollover
+  // does not fold the rows away before compaction gets a chance.
+  for (int d = 0; d < 40; ++d) {
+    for (int sess = 0; sess < 4; ++sess) {
+      ASSERT_TRUE(store.addSession("/a.epub", NOW - d * DAY - sess * 3600, 60, 0, 100));
+    }
   }
 
   ReadingStatsSummary s;
   ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
   // Past the threshold with >=25% savings: the store was rewritten merged,
   // and the summary reflects it (session count included). Totals survive.
-  EXPECT_EQ(s.sessions, 100u);
-  EXPECT_EQ(s.totalSeconds, 100u * 180u);
+  EXPECT_EQ(s.sessions, 40u);
+  EXPECT_EQ(s.totalSeconds, 160u * 60u);
   const auto& bytes = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
-  EXPECT_EQ(bytes.size(), 8u + 100u * (20u + 7u));
+  EXPECT_EQ(bytes.size(), 8u + 40u * (20u + 7u));
 
   // A second load sees the already-compacted store, same numbers.
   ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
-  EXPECT_EQ(s.sessions, 100u);
-  EXPECT_EQ(s.totalSeconds, 100u * 180u);
+  EXPECT_EQ(s.sessions, 40u);
+  EXPECT_EQ(s.totalSeconds, 160u * 60u);
 }
 
 TEST_F(StoreTest, LoadSkipsCompactionWhenNothingMerges) {
   auto& store = ReadingStatsStore::getInstance();
-  // 160 sessions, one per local day: past the record threshold but nothing
-  // to merge, so the store must stay untouched.
-  for (int d = 0; d < 160; ++d) {
-    ASSERT_TRUE(store.addSession("/a.epub", NOW - d * DAY, 60, 0, 100));
+  // 160 sessions on distinct (day, book) pairs — past the record threshold
+  // but nothing to merge, so the store must stay untouched. 40 days x 4
+  // books stays inside the rollover window.
+  for (int d = 0; d < 40; ++d) {
+    for (int b = 0; b < 4; ++b) {
+      const std::string path = "/b" + std::to_string(b) + ".epub";
+      ASSERT_TRUE(store.addSession(path, NOW - d * DAY - b * 3600, 60, 0, 100));
+    }
   }
   const auto before = fake::files["/.crosspoint/reading_stats.bin"]->bytes.size();
 
@@ -339,4 +346,586 @@ TEST_F(StoreTest, GarbageFileStartsFreshOnAppend) {
   ReadingStatsSummary s;
   ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
   EXPECT_EQ(s.sessions, 1u);
+}
+
+// ------------------------------------------------------- monthly rollups ---
+
+ReadingStatsMonthRollup rollup(const uint16_t year, const uint8_t month) {
+  ReadingStatsMonthRollup r;
+  r.year = year;
+  r.month = month;
+  r.totalSeconds = 12345;
+  r.sessionCount = 42;
+  r.dayMask = 0x0000000Fu;  // days 1..4
+  r.maxStreakDays = 4;
+  r.books.push_back({"/a.epub", 8000});
+  r.books.push_back({"/dir/b fb2.epub", 4345});
+  return r;
+}
+
+void expectRollupEq(const ReadingStatsMonthRollup& a, const ReadingStatsMonthRollup& b) {
+  EXPECT_EQ(a.year, b.year);
+  EXPECT_EQ(a.month, b.month);
+  EXPECT_EQ(a.totalSeconds, b.totalSeconds);
+  EXPECT_EQ(a.sessionCount, b.sessionCount);
+  EXPECT_EQ(a.dayMask, b.dayMask);
+  EXPECT_EQ(a.maxStreakDays, b.maxStreakDays);
+  ASSERT_EQ(a.books.size(), b.books.size());
+  for (size_t i = 0; i < a.books.size(); ++i) {
+    EXPECT_EQ(a.books[i].path, b.books[i].path);
+    EXPECT_EQ(a.books[i].seconds, b.books[i].seconds);
+  }
+}
+
+TEST(MonthRollups, RoundTripEmpty) {
+  const auto bytes = serializeMonthRollups({});
+  std::vector<ReadingStatsMonthRollup> out;
+  ASSERT_TRUE(parseMonthRollups(bytes.data(), bytes.size(), out));
+  EXPECT_TRUE(out.empty());
+}
+
+TEST(MonthRollups, RoundTripPreservesEveryField) {
+  std::vector<ReadingStatsMonthRollup> in;
+  in.push_back(rollup(2026, 10));
+  in.push_back(rollup(2026, 11));
+  in.back().books.clear();  // a month with no books must round-trip too
+  in.push_back(rollup(2027, 1));
+
+  const auto bytes = serializeMonthRollups(in);
+  std::vector<ReadingStatsMonthRollup> out;
+  ASSERT_TRUE(parseMonthRollups(bytes.data(), bytes.size(), out));
+  ASSERT_EQ(out.size(), 3u);
+  for (size_t i = 0; i < in.size(); ++i) expectRollupEq(in[i], out[i]);
+}
+
+TEST(MonthRollups, RoundTripUtf8AndMaxLengthPaths) {
+  ReadingStatsMonthRollup r = rollup(2026, 2);
+  r.books[0].path = "/книги/Десятая жертва.epub";
+  r.books[1].path.assign(512, 'x');  // on-disk path cap
+  const auto bytes = serializeMonthRollups({r});
+  std::vector<ReadingStatsMonthRollup> out;
+  ASSERT_TRUE(parseMonthRollups(bytes.data(), bytes.size(), out));
+  ASSERT_EQ(out.size(), 1u);
+  expectRollupEq(r, out[0]);
+}
+
+TEST(MonthRollups, ParseRejectsBadMagic) {
+  auto bytes = serializeMonthRollups({rollup(2026, 10)});
+  bytes[0] = 'X';
+  std::vector<ReadingStatsMonthRollup> out;
+  EXPECT_FALSE(parseMonthRollups(bytes.data(), bytes.size(), out));
+  EXPECT_TRUE(out.empty());
+}
+
+TEST(MonthRollups, ParseRejectsUnknownVersion) {
+  auto bytes = serializeMonthRollups({rollup(2026, 10)});
+  bytes[4] = 99;
+  std::vector<ReadingStatsMonthRollup> out;
+  EXPECT_FALSE(parseMonthRollups(bytes.data(), bytes.size(), out));
+}
+
+TEST(MonthRollups, ParseRejectsTruncationAtAnyPoint) {
+  const auto bytes = serializeMonthRollups({rollup(2026, 10)});
+  std::vector<ReadingStatsMonthRollup> out;
+  // Every strict prefix shorter than the full image must fail — except the
+  // bare 8-byte header, which is a valid empty store. The fixed record part
+  // and each book entry are all bounds-checked.
+  for (size_t cut = 0; cut < bytes.size(); ++cut) {
+    if (cut == 8u) continue;
+    EXPECT_FALSE(parseMonthRollups(bytes.data(), cut, out)) << "cut at " << cut;
+  }
+  ASSERT_TRUE(parseMonthRollups(bytes.data(), bytes.size(), out));
+}
+
+TEST(MonthRollups, ParseRejectsInvalidMonth) {
+  auto bytes = serializeMonthRollups({rollup(2026, 10)});
+  bytes[8 + 2] = 13;  // first record, month field
+  std::vector<ReadingStatsMonthRollup> out;
+  EXPECT_FALSE(parseMonthRollups(bytes.data(), bytes.size(), out));
+}
+
+TEST(MonthRollups, ParseRejectsZeroPathLen) {
+  auto bytes = serializeMonthRollups({rollup(2026, 10)});
+  // First record starts at 8; fixed part is 20 bytes, then book 0:
+  // u32 seconds, u16 pathLen.
+  bytes[8 + 20 + 4] = 0;
+  bytes[8 + 20 + 5] = 0;
+  std::vector<ReadingStatsMonthRollup> out;
+  EXPECT_FALSE(parseMonthRollups(bytes.data(), bytes.size(), out));
+}
+
+TEST_F(StoreTest, MonthlyRollupsRoundTripThroughTheFile) {
+  auto& store = ReadingStatsStore::getInstance();
+  std::vector<ReadingStatsMonthRollup> in;
+  in.push_back(rollup(2026, 10));
+  in.push_back(rollup(2026, 11));
+  ASSERT_TRUE(store.storeMonthRollups(in));
+
+  std::vector<ReadingStatsMonthRollup> out;
+  ASSERT_TRUE(store.loadMonthRollups(out));
+  ASSERT_EQ(out.size(), 2u);
+  expectRollupEq(in[0], out[0]);
+  expectRollupEq(in[1], out[1]);
+}
+
+TEST_F(StoreTest, MonthlyRollupsMissingFileReadsAsAbsent) {
+  auto& store = ReadingStatsStore::getInstance();
+  std::vector<ReadingStatsMonthRollup> out;
+  EXPECT_FALSE(store.loadMonthRollups(out));
+  EXPECT_TRUE(out.empty());
+}
+
+TEST_F(StoreTest, MonthlyRollupsGarbageFileReadsAsAbsent) {
+  fake::add("/.crosspoint/reading_stats_monthly.bin", "not a rollup file");
+  auto& store = ReadingStatsStore::getInstance();
+  std::vector<ReadingStatsMonthRollup> out;
+  EXPECT_FALSE(store.loadMonthRollups(out));
+  EXPECT_TRUE(out.empty());
+}
+
+// -------------------------------------------------- rollup construction ---
+
+// Epoch of a local wall-clock moment under the test TZ: build the moment as
+// UTC fields with timegm, then shift back by the offset.
+int64_t localEpoch(const int y, const int mon, const int d, const int h = 12, const int min = 0) {
+  struct tm t {};
+  t.tm_year = y - 1900;
+  t.tm_mon = mon - 1;
+  t.tm_mday = d;
+  t.tm_hour = h;
+  t.tm_min = min;
+  return static_cast<int64_t>(timegm(&t)) - TZ;
+}
+
+TEST(MonthRollupBuild, DaysInMonthLeapRules) {
+  EXPECT_EQ(readingStatsDaysInMonth(2026, 1), 31u);
+  EXPECT_EQ(readingStatsDaysInMonth(2026, 2), 28u);
+  EXPECT_EQ(readingStatsDaysInMonth(2028, 2), 29u);  // leap
+  EXPECT_EQ(readingStatsDaysInMonth(2000, 2), 29u);  // leap (400-rule)
+  EXPECT_EQ(readingStatsDaysInMonth(2100, 2), 28u);  // not leap (100-rule)
+  EXPECT_EQ(readingStatsDaysInMonth(2026, 4), 30u);
+  EXPECT_EQ(readingStatsDaysInMonth(2026, 0), 0u);
+  EXPECT_EQ(readingStatsDaysInMonth(2026, 13), 0u);
+}
+
+TEST(MonthRollupBuild, MaxStreakFromMask) {
+  EXPECT_EQ(readingStatsMaxStreakFromMask(0, 31), 0u);
+  EXPECT_EQ(readingStatsMaxStreakFromMask(0x7FFFFFFFu, 31), 31u);   // full month
+  EXPECT_EQ(readingStatsMaxStreakFromMask(0x00000007u, 31), 3u);    // days 1..3
+  EXPECT_EQ(readingStatsMaxStreakFromMask(0x00000017u, 31), 3u);    // days 1..3 + 5
+  EXPECT_EQ(readingStatsMaxStreakFromMask(0x00000017u, 4), 3u);     // day 5 beyond a 4-day month
+}
+
+TEST(MonthRollupBuild, EmptyMonthYieldsEmptyRollup) {
+  const auto r = buildMonthRollup({rec("/a.epub", localEpoch(2026, 11, 5), 120)}, 2026, 10, TZ);
+  EXPECT_EQ(r.year, 2026u);
+  EXPECT_EQ(r.month, 10u);
+  EXPECT_EQ(r.totalSeconds, 0u);
+  EXPECT_EQ(r.sessionCount, 0u);
+  EXPECT_EQ(r.dayMask, 0u);
+  EXPECT_EQ(r.maxStreakDays, 0u);
+  EXPECT_TRUE(r.books.empty());
+}
+
+TEST(MonthRollupBuild, SumsAndMaskCoverOnlyTheRequestedMonth) {
+  std::vector<ReadingSessionRecord> records;
+  records.push_back(rec("/a.epub", localEpoch(2026, 10, 1, 9), 100));
+  records.push_back(rec("/a.epub", localEpoch(2026, 10, 1, 21), 50));   // same day again
+  records.push_back(rec("/b.epub", localEpoch(2026, 10, 3), 200));
+  records.push_back(rec("/a.epub", localEpoch(2026, 9, 30, 23), 999));   // previous month
+  records.push_back(rec("/a.epub", localEpoch(2026, 11, 1, 0, 1), 888)); // next month
+
+  const auto r = buildMonthRollup(records, 2026, 10, TZ);
+  EXPECT_EQ(r.totalSeconds, 350u);
+  EXPECT_EQ(r.sessionCount, 3u);
+  EXPECT_EQ(r.dayMask, 0x00000005u);  // days 1 and 3
+  EXPECT_EQ(r.maxStreakDays, 1u);
+  ASSERT_EQ(r.books.size(), 2u);
+  // Sorted by seconds desc: b (200) before a (150).
+  EXPECT_EQ(r.books[0].path, "/b.epub");
+  EXPECT_EQ(r.books[0].seconds, 200u);
+  EXPECT_EQ(r.books[1].path, "/a.epub");
+  EXPECT_EQ(r.books[1].seconds, 150u);
+}
+
+TEST(MonthRollupBuild, MonthBoundaryFollowsLocalTime) {
+  // UTC+6: local Nov 1 01:00 is still Oct 31 19:00 UTC. The session belongs
+  // to November, day 1.
+  const auto atBoundary = localEpoch(2026, 11, 1, 1);
+  std::vector<ReadingSessionRecord> records{rec("/a.epub", atBoundary, 60)};
+
+  const auto oct = buildMonthRollup(records, 2026, 10, TZ);
+  EXPECT_EQ(oct.totalSeconds, 0u);
+  const auto nov = buildMonthRollup(records, 2026, 11, TZ);
+  EXPECT_EQ(nov.totalSeconds, 60u);
+  EXPECT_EQ(nov.dayMask, 0x00000001u);
+}
+
+TEST(MonthRollupBuild, StreakAcrossWholeMonthIsExact) {
+  std::vector<ReadingSessionRecord> records;
+  for (int d = 5; d <= 19; ++d) records.push_back(rec("/a.epub", localEpoch(2026, 10, d), 60));
+  const auto r = buildMonthRollup(records, 2026, 10, TZ);
+  EXPECT_EQ(r.maxStreakDays, 15u);
+}
+
+TEST(MonthRollupBuild, BuiltRollupSurvivesSerialization) {
+  std::vector<ReadingSessionRecord> records;
+  records.push_back(rec("/a.epub", localEpoch(2026, 10, 1), 100));
+  records.push_back(rec("/b.epub", localEpoch(2026, 10, 2), 200));
+  const auto built = buildMonthRollup(records, 2026, 10, TZ);
+
+  const auto bytes = serializeMonthRollups({built});
+  std::vector<ReadingStatsMonthRollup> out;
+  ASSERT_TRUE(parseMonthRollups(bytes.data(), bytes.size(), out));
+  ASSERT_EQ(out.size(), 1u);
+  expectRollupEq(built, out[0]);
+}
+
+// -------------------------------------------------------------- rollover ---
+
+std::pair<uint16_t, uint8_t> localYMof(const int64_t epoch) {
+  const time_t shifted = epoch + TZ;
+  struct tm local {};
+  gmtime_r(&shifted, &local);
+  return {static_cast<uint16_t>(local.tm_year + 1900), static_cast<uint8_t>(local.tm_mon + 1)};
+}
+
+std::pair<uint16_t, uint8_t> shiftMonths(const uint16_t y, const uint8_t m, const int delta) {
+  const int v = y * 12 + (m - 1) + delta;
+  return {static_cast<uint16_t>(v / 12), static_cast<uint8_t>(v % 12 + 1)};
+}
+
+// Noon of the 15th of the month `monthsBack` before the current local month.
+int64_t epochMonthsBack(const int monthsBack) {
+  const auto [y, m] = localYMof(NOW);
+  const auto [ty, tm] = shiftMonths(y, m, -monthsBack);
+  return localEpoch(ty, tm, 15);
+}
+
+TEST_F(StoreTest, RolloverFoldsCompletedMonthsIntoTheRollupStore) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/old.epub", epochMonthsBack(3), 300, 0, 100));
+  ASSERT_TRUE(store.addSession("/old.epub", epochMonthsBack(3) + DAY, 100, 0, 100));  // day 16: streak of 2
+  ASSERT_TRUE(store.addSession("/mid.epub", epochMonthsBack(2), 200, 0, 100));
+  ASSERT_TRUE(store.addSession("/prev.epub", epochMonthsBack(1), 400, 0, 100));
+  ASSERT_TRUE(store.addSession("/cur.epub", NOW - 60, 500, 0, 100));
+
+  ReadingStatsSummary s;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+
+  const auto [curY, curM] = localYMof(NOW);
+  std::vector<ReadingStatsMonthRollup> rollups;
+  ASSERT_TRUE(store.loadMonthRollups(rollups));
+  ASSERT_EQ(rollups.size(), 2u);  // sorted by (year, month)
+  const auto [y3, m3] = shiftMonths(curY, curM, -3);
+  const auto [y2, m2] = shiftMonths(curY, curM, -2);
+  EXPECT_EQ(rollups[0].year, y3);
+  EXPECT_EQ(rollups[0].month, m3);
+  EXPECT_EQ(rollups[0].totalSeconds, 400u);
+  EXPECT_EQ(rollups[0].sessionCount, 2u);
+  EXPECT_EQ(rollups[0].maxStreakDays, 2u);
+  ASSERT_EQ(rollups[0].books.size(), 1u);
+  EXPECT_EQ(rollups[0].books[0].path, "/old.epub");
+  EXPECT_EQ(rollups[0].books[0].seconds, 400u);
+  EXPECT_EQ(rollups[1].year, y2);
+  EXPECT_EQ(rollups[1].month, m2);
+  EXPECT_EQ(rollups[1].totalSeconds, 200u);
+
+  // The raw store keeps the current + previous month only; the summary
+  // merges both sources (raw 900 s / 2 sessions + rollups 600 s / 3).
+  EXPECT_EQ(s.sessions, 5u);
+  EXPECT_EQ(s.totalSeconds, 1500u);
+  EXPECT_EQ(s.distinctBooks, 4u);
+  ASSERT_FALSE(s.topBooks.empty());
+  EXPECT_EQ(s.topBooks[0].path, "/cur.epub");
+  EXPECT_EQ(s.topBooks[0].seconds, 500u);
+}
+
+TEST_F(StoreTest, RolloverIsIdempotent) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/old.epub", epochMonthsBack(3), 300, 0, 100));
+  ASSERT_TRUE(store.addSession("/cur.epub", NOW - 60, 500, 0, 100));
+
+  ReadingStatsSummary s;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+  const auto rawAfterFirst = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
+  const auto rollAfterFirst = fake::files["/.crosspoint/reading_stats_monthly.bin"]->bytes;
+
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+  EXPECT_EQ(fake::files["/.crosspoint/reading_stats.bin"]->bytes, rawAfterFirst);
+  EXPECT_EQ(fake::files["/.crosspoint/reading_stats_monthly.bin"]->bytes, rollAfterFirst);
+  EXPECT_EQ(s.sessions, 2u);        // 1 raw + 1 rolled up
+  EXPECT_EQ(s.totalSeconds, 800u);  // 500 raw + 300 rolled up
+}
+
+TEST_F(StoreTest, RolloverKeepsStoreUntouchedWithoutOldRecords) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/prev.epub", epochMonthsBack(1), 400, 0, 100));
+  ASSERT_TRUE(store.addSession("/cur.epub", NOW - 60, 500, 0, 100));
+  const auto before = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
+
+  ReadingStatsSummary s;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+  EXPECT_EQ(fake::files["/.crosspoint/reading_stats.bin"]->bytes, before);
+  EXPECT_EQ(fake::files.count("/.crosspoint/reading_stats_monthly.bin"), 0u);
+  EXPECT_EQ(s.sessions, 2u);
+}
+
+TEST_F(StoreTest, AlreadyRolledMonthIsNotMergedTwice) {
+  auto& store = ReadingStatsStore::getInstance();
+  // A torn earlier rollover: the month is in the rollup store while its raw
+  // rows are still on disk. The merge must not sum them a second time.
+  const auto [curY, curM] = localYMof(NOW);
+  const auto [y3, m3] = shiftMonths(curY, curM, -3);
+  ReadingStatsMonthRollup existing;
+  existing.year = y3;
+  existing.month = m3;
+  existing.totalSeconds = 777;
+  existing.sessionCount = 5;
+  ASSERT_TRUE(store.storeMonthRollups({existing}));
+  ASSERT_TRUE(store.addSession("/old.epub", epochMonthsBack(3), 300, 0, 100));
+  ASSERT_TRUE(store.addSession("/cur.epub", NOW - 60, 500, 0, 100));
+
+  ReadingStatsSummary s;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+
+  std::vector<ReadingStatsMonthRollup> rollups;
+  ASSERT_TRUE(store.loadMonthRollups(rollups));
+  ASSERT_EQ(rollups.size(), 1u);
+  EXPECT_EQ(rollups[0].totalSeconds, 777u);
+  EXPECT_EQ(rollups[0].sessionCount, 5u);
+  // ...and the duplicated raw rows are gone now: the summary is the
+  // existing rollup (777 s / 5 sessions) plus the retained raw session.
+  EXPECT_EQ(s.sessions, 6u);
+  EXPECT_EQ(s.totalSeconds, 1277u);
+}
+
+TEST_F(StoreTest, RolloverMigratesManyOldMonthsSorted) {
+  auto& store = ReadingStatsStore::getInstance();
+  for (int back = 6; back >= 2; --back) {
+    ASSERT_TRUE(store.addSession("/m.epub", epochMonthsBack(back), static_cast<uint32_t>(back * 100), 0, 100));
+  }
+  ASSERT_TRUE(store.addSession("/cur.epub", NOW - 60, 50, 0, 100));
+
+  ReadingStatsSummary s;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+
+  std::vector<ReadingStatsMonthRollup> rollups;
+  ASSERT_TRUE(store.loadMonthRollups(rollups));
+  ASSERT_EQ(rollups.size(), 5u);
+  const auto [curY, curM] = localYMof(NOW);
+  for (int i = 0; i < 5; ++i) {
+    const auto [ey, em] = shiftMonths(curY, curM, -(6 - i));
+    EXPECT_EQ(rollups[i].year, ey);
+    EXPECT_EQ(rollups[i].month, em);
+    EXPECT_EQ(rollups[i].totalSeconds, static_cast<uint32_t>((6 - i) * 100));
+  }
+}
+
+// --------------------------------------------------- combined aggregation ---
+
+ReadingStatsMonthRollup rollupWith(const uint16_t year, const uint8_t month, const uint32_t totalSeconds,
+                                   const uint32_t sessionCount, const uint32_t dayMask,
+                                   std::vector<ReadingStatsMonthBook> books) {
+  ReadingStatsMonthRollup r;
+  r.year = year;
+  r.month = month;
+  r.totalSeconds = totalSeconds;
+  r.sessionCount = sessionCount;
+  r.dayMask = dayMask;
+  r.maxStreakDays = readingStatsMaxStreakFromMask(dayMask, readingStatsDaysInMonth(year, month));
+  r.books = std::move(books);
+  return r;
+}
+
+TEST(CombinedAggregate, TotalsAndBooksAreUnionsOfRawAndRollups) {
+  std::vector<ReadingSessionRecord> records;
+  records.push_back(rec("/a.epub", NOW - 60, 100));
+  records.push_back(rec("/b.epub", NOW - 30, 200));
+  std::vector<ReadingStatsMonthRollup> rollups;
+  rollups.push_back(rollupWith(2026, 8, 1000, 7, 0x1, {{"/b.epub", 300}, {"/c.epub", 700}}));
+
+  const auto s = aggregateReadingStatsWithRollups(records, rollups, NOW, TZ);
+  EXPECT_EQ(s.sessions, 9u);             // 2 raw + 7 rolled up
+  EXPECT_EQ(s.totalSeconds, 1300u);      // 300 raw + 1000 rolled up
+  EXPECT_EQ(s.distinctBooks, 3u);        // a (raw), b (both), c (rollup)
+  ASSERT_EQ(s.topBooks.size(), 3u);
+  EXPECT_EQ(s.topBooks[0].path, "/c.epub");
+  EXPECT_EQ(s.topBooks[0].seconds, 700u);
+  EXPECT_EQ(s.topBooks[1].path, "/b.epub");
+  EXPECT_EQ(s.topBooks[1].seconds, 500u);  // raw 200 + rollup 300
+  EXPECT_EQ(s.topBooks[2].path, "/a.epub");
+  // Raw-only buckets are untouched.
+  EXPECT_EQ(s.todaySeconds, 300u);
+}
+
+TEST(CombinedAggregate, WithoutRollupsMatchesPlainAggregation) {
+  std::vector<ReadingSessionRecord> records;
+  records.push_back(rec("/a.epub", NOW - 60, 100));
+  const auto combined = aggregateReadingStatsWithRollups(records, {}, NOW, TZ);
+  const auto plain = aggregateReadingStats(records, NOW, TZ);
+  EXPECT_EQ(combined.sessions, plain.sessions);
+  EXPECT_EQ(combined.totalSeconds, plain.totalSeconds);
+  EXPECT_EQ(combined.streakDays, plain.streakDays);
+  EXPECT_EQ(combined.distinctBooks, plain.distinctBooks);
+}
+
+TEST(CombinedAggregate, StreakCrossesIntoRolledUpMonth) {
+  // NOW is locally the 15th. Raw: reading on days 1..15 of the current
+  // month. Rolled-up previous month: mask with the last 3 days set. The
+  // streak must walk across the boundary: 15 raw + 3 rolled up.
+  const auto [curY, curM] = localYMof(NOW);
+  std::vector<ReadingSessionRecord> records;
+  for (int d = 1; d <= 15; ++d) records.push_back(rec("/a.epub", localEpoch(curY, curM, d), 60));
+  const auto [py, pm] = shiftMonths(curY, curM, -1);
+  const uint8_t pmDays = readingStatsDaysInMonth(py, pm);
+  uint32_t mask = 0;
+  for (int d = pmDays - 2; d <= pmDays; ++d) mask |= 1u << (d - 1);
+  std::vector<ReadingStatsMonthRollup> rollups{rollupWith(py, pm, 1000, 3, mask, {{"/a.epub", 1000}})};
+
+  const auto s = aggregateReadingStatsWithRollups(records, rollups, NOW, TZ);
+  EXPECT_EQ(s.streakDays, 18u);
+}
+
+TEST(CombinedAggregate, StreakCrossesTwoRolledUpMonths) {
+  // Same 15 raw days; previous month fully masked, the one before with its
+  // last 2 days set: 15 + pmDays + 2.
+  const auto [curY, curM] = localYMof(NOW);
+  std::vector<ReadingSessionRecord> records;
+  for (int d = 1; d <= 15; ++d) records.push_back(rec("/a.epub", localEpoch(curY, curM, d), 60));
+  const auto [py, pm] = shiftMonths(curY, curM, -1);
+  const auto [pyy, pmm] = shiftMonths(curY, curM, -2);
+  const uint8_t pmDays = readingStatsDaysInMonth(py, pm);
+  const uint8_t pmmDays = readingStatsDaysInMonth(pyy, pmm);
+  const uint32_t fullMask = pmDays == 31 ? 0x7FFFFFFFu : ((1u << pmDays) - 1);
+  uint32_t tailMask = 0;
+  for (int d = pmmDays - 1; d <= pmmDays; ++d) tailMask |= 1u << (d - 1);
+  std::vector<ReadingStatsMonthRollup> rollups{rollupWith(py, pm, 1000, 10, fullMask, {}),
+                                               rollupWith(pyy, pmm, 500, 2, tailMask, {})};
+
+  const auto s = aggregateReadingStatsWithRollups(records, rollups, NOW, TZ);
+  EXPECT_EQ(s.streakDays, static_cast<uint16_t>(15 + pmDays + 2));
+}
+
+TEST(CombinedAggregate, StreakStopsAtUnrolledGap) {
+  // Raw days 1..15; previous month rolled up WITHOUT its last day: the walk
+  // stops at the boundary, streak is the raw 15.
+  const auto [curY, curM] = localYMof(NOW);
+  std::vector<ReadingSessionRecord> records;
+  for (int d = 1; d <= 15; ++d) records.push_back(rec("/a.epub", localEpoch(curY, curM, d), 60));
+  const auto [py, pm] = shiftMonths(curY, curM, -1);
+  std::vector<ReadingStatsMonthRollup> rollups{rollupWith(py, pm, 1000, 3, 0x00000007u, {})};  // days 1..3 only
+
+  const auto s = aggregateReadingStatsWithRollups(records, rollups, NOW, TZ);
+  EXPECT_EQ(s.streakDays, 15u);
+}
+
+TEST_F(StoreTest, StreakSurvivesRolloverEndToEnd) {
+  // Reading every day from 40 days ago through today: after the rollover the
+  // days older than the previous month live only in rollup masks, and the
+  // dashboard streak must still read 41.
+  auto& store = ReadingStatsStore::getInstance();
+  for (int d = 40; d >= 0; --d) {
+    ASSERT_TRUE(store.addSession("/a.epub", NOW - d * DAY - 3600, 60, 0, 100));
+  }
+  ReadingStatsSummary s;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+  EXPECT_EQ(s.streakDays, 41u);
+
+  // And again from the persisted stores (the rollover has committed).
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+  EXPECT_EQ(s.streakDays, 41u);
+}
+
+// -------------------------------------------------------- yearly summary ---
+
+TEST(YearSummary, UnionsRollupsAndRawWithoutDoubleCounting) {
+  // 2026: October rolled up; November still raw. A torn-rollover raw row for
+  // October must be skipped (the rollup month is authoritative).
+  std::vector<ReadingStatsMonthRollup> rollups{rollupWith(2026, 10, 1000, 7, 0x7, {{"/b.epub", 600}, {"/a.epub", 400}})};
+  std::vector<ReadingSessionRecord> records;
+  records.push_back(rec("/a.epub", localEpoch(2026, 11, 5), 300));       // November raw: counts
+  records.push_back(rec("/c.epub", localEpoch(2026, 11, 6), 100));       // November raw: counts
+  records.push_back(rec("/a.epub", localEpoch(2026, 10, 20), 999));      // rolled month: skipped
+  records.push_back(rec("/a.epub", localEpoch(2025, 12, 31, 23), 555));  // other year: ignored
+
+  const auto y = buildYearSummary(2026, rollups, records, TZ);
+  EXPECT_EQ(y.totalSeconds, 1400u);   // 1000 + 300 + 100
+  EXPECT_EQ(y.sessionCount, 9u);      // 7 + 2
+  EXPECT_EQ(y.distinctBooks, 3u);     // a, b, c
+  ASSERT_EQ(y.topBooks.size(), 3u);
+  EXPECT_EQ(y.topBooks[0].path, "/a.epub");  // 400 + 300
+  EXPECT_EQ(y.topBooks[0].seconds, 700u);
+  EXPECT_EQ(y.topBooks[1].path, "/b.epub");
+  EXPECT_EQ(y.topBooks[2].path, "/c.epub");
+}
+
+TEST(YearSummary, MaxStreakStitchesAcrossMonths) {
+  // January 30..31 + February 1..2: a 4-day run no single month contains.
+  std::vector<ReadingStatsMonthRollup> rollups{
+      rollupWith(2026, 1, 100, 2, (1u << 29) | (1u << 30), {}),
+      rollupWith(2026, 2, 100, 2, 0x3, {}),
+  };
+  const auto y = buildYearSummary(2026, rollups, {}, TZ);
+  EXPECT_EQ(y.maxStreakDays, 4u);
+}
+
+TEST(YearSummary, MaxStreakBreaksOnEmptyMonth) {
+  // January fully read, February empty, March 1: no stitch across the gap.
+  std::vector<ReadingStatsMonthRollup> rollups{
+      rollupWith(2026, 1, 100, 31, 0x7FFFFFFFu, {}),
+      rollupWith(2026, 3, 100, 1, 0x1, {}),
+  };
+  const auto y = buildYearSummary(2026, rollups, {}, TZ);
+  EXPECT_EQ(y.maxStreakDays, 31u);
+}
+
+TEST(YearSummary, LeapFebruaryLengthRespected) {
+  // 2028-02-29 set: the streak walk must look at day 29.
+  std::vector<ReadingStatsMonthRollup> rollups{
+      rollupWith(2028, 2, 100, 2, (1u << 27) | (1u << 28), {}),  // days 28, 29
+      rollupWith(2028, 3, 100, 1, 0x1, {}),                      // day 1
+  };
+  const auto y = buildYearSummary(2028, rollups, {}, TZ);
+  EXPECT_EQ(y.maxStreakDays, 3u);
+}
+
+TEST(YearSummary, TopBooksCappedAtTen) {
+  ReadingStatsMonthRollup r = rollupWith(2026, 5, 0, 0, 0x1, {});
+  for (int i = 0; i < 15; ++i) {
+    r.books.push_back({"/book" + std::to_string(i) + ".epub", static_cast<uint32_t>((i + 1) * 10)});
+    r.totalSeconds += static_cast<uint32_t>((i + 1) * 10);
+  }
+  const auto y = buildYearSummary(2026, {r}, {}, TZ);
+  EXPECT_EQ(y.distinctBooks, 15u);
+  ASSERT_EQ(y.topBooks.size(), 10u);
+  EXPECT_EQ(y.topBooks[0].seconds, 150u);
+}
+
+TEST(YearSummary, EmptyInputsGiveZeroedYear) {
+  const auto y = buildYearSummary(2026, {}, {}, TZ);
+  EXPECT_EQ(y.year, 2026u);
+  EXPECT_EQ(y.totalSeconds, 0u);
+  EXPECT_EQ(y.sessionCount, 0u);
+  EXPECT_EQ(y.distinctBooks, 0u);
+  EXPECT_EQ(y.maxStreakDays, 0u);
+  EXPECT_TRUE(y.topBooks.empty());
+}
+
+TEST(GrowthPct, ComputesTenthsOfPercent) {
+  int32_t pct = 0;
+  ASSERT_TRUE(readingStatsGrowthPctX10(1125, 1000, pct));
+  EXPECT_EQ(pct, 125);    // +12.5%
+  ASSERT_TRUE(readingStatsGrowthPctX10(500, 1000, pct));
+  EXPECT_EQ(pct, -500);   // -50.0%
+  ASSERT_TRUE(readingStatsGrowthPctX10(1000, 1000, pct));
+  EXPECT_EQ(pct, 0);
+  ASSERT_TRUE(readingStatsGrowthPctX10(0, 1000, pct));
+  EXPECT_EQ(pct, -1000);  // -100.0%
+}
+
+TEST(GrowthPct, ZeroBaseHasNoMeaningfulFigure) {
+  int32_t pct = 0;
+  EXPECT_FALSE(readingStatsGrowthPctX10(100, 0, pct));
+  EXPECT_FALSE(readingStatsGrowthPctX10(0, 0, pct));
 }

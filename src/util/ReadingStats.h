@@ -19,9 +19,11 @@
 //           u16 endProgressBp, u16 pathLen, u16 reserved(0), char path[pathLen]
 // A torn tail record (power loss mid-append) is dropped on read.
 
+#include <cstddef>
 #include <cstdint>
 #include <ctime>
 #include <string>
+#include <utility>
 #include <vector>
 
 // UTC offset (seconds) of the active timezone (TZ is pushed into newlib at
@@ -45,6 +47,15 @@ inline int32_t readingStatsTzOffsetSec(int64_t nowEpoch) {
 // compute exactly the same bucket the aggregation uses.
 inline int32_t readingStatsLocalDayIndex(const int64_t epoch, const int32_t tzOffsetSec) {
   return static_cast<int32_t>((epoch + tzOffsetSec) / 86400);
+}
+
+// Local (year, month 1..12) of an epoch: gmtime of the tz-shifted value reads
+// as the local wall clock (same trick as the day index).
+inline std::pair<uint16_t, uint8_t> readingStatsLocalYearMonth(const int64_t epoch, const int32_t tzOffsetSec) {
+  const time_t shifted = epoch + tzOffsetSec;
+  struct tm local {};
+  gmtime_r(&shifted, &local);
+  return {static_cast<uint16_t>(local.tm_year + 1900), static_cast<uint8_t>(local.tm_mon + 1)};
 }
 
 struct ReadingSessionRecord {
@@ -97,6 +108,86 @@ struct ReadingStatsSummary {
 ReadingStatsSummary aggregateReadingStats(const std::vector<ReadingSessionRecord>& records, int64_t nowEpoch,
                                           int32_t tzOffsetSec);
 
+// Monthly rollup (stats v2, see stats-v2-plan.md): raw sessions are kept for
+// the current and previous month only; completed months fold into
+// /.crosspoint/reading_stats_monthly.bin:
+//   header  8 bytes: "RSM1" + u32 version (little-endian)
+//   record  20 bytes fixed + per-book entries:
+//           u16 year, u8 month, u8 reserved(0),
+//           u32 totalSeconds, u32 sessionCount, u32 dayMask,
+//           u16 maxStreakDays, u16 bookCount,
+//           then bookCount x { u32 seconds, u16 pathLen, char path[pathLen] }
+// dayMask bit i marks reading on the (i+1)-th of the month, so cross-month
+// streaks and the month's max streak stay exact after raw rows are dropped.
+// The full per-book map (not just a top-10) makes yearly distinct-book and
+// top-book figures exact unions of the months.
+struct ReadingStatsMonthBook {
+  std::string path;
+  uint32_t seconds = 0;
+};
+
+struct ReadingStatsMonthRollup {
+  uint16_t year = 0;  // full year, e.g. 2026
+  uint8_t month = 0;  // 1..12
+  uint32_t totalSeconds = 0;
+  uint32_t sessionCount = 0;
+  uint32_t dayMask = 0;  // bit i = reading on day (i+1)
+  uint16_t maxStreakDays = 0;
+  std::vector<ReadingStatsMonthBook> books;  // every book read that month
+};
+
+// Pure serialization (host-testable): rollups <-> byte image of the whole
+// RSM1 file, little-endian. parseMonthRollups is strict: any malformation
+// (bad magic, unknown version, truncated record, bad path length) fails the
+// whole parse and `out` stays empty — the caller then treats the rollup file
+// as absent (raw sessions are authoritative and rebuild it).
+std::vector<uint8_t> serializeMonthRollups(const std::vector<ReadingStatsMonthRollup>& rollups);
+bool parseMonthRollups(const uint8_t* data, size_t size, std::vector<ReadingStatsMonthRollup>& out);
+
+// Rollup construction (host-testable). buildMonthRollup folds the raw
+// sessions of one local month (year 2026..., month 1..12) into a rollup:
+// per-book seconds, session count, dayMask over the month's days and the
+// max streak within the month. Records outside the month are ignored; books
+// come out sorted by seconds desc, path asc (stable file image).
+ReadingStatsMonthRollup buildMonthRollup(const std::vector<ReadingSessionRecord>& records, uint16_t year,
+                                         uint8_t month, int32_t tzOffsetSec);
+uint8_t readingStatsDaysInMonth(uint16_t year, uint8_t month);
+uint16_t readingStatsMaxStreakFromMask(uint32_t dayMask, uint8_t daysInMonth);
+
+// Combined aggregation (host-testable): the plain raw-records summary with
+// the completed-month rollups merged in. totalSeconds / sessions gain the
+// rollup sums; distinctBooks / topBooks are exact unions of raw and rollup
+// per-book maps (a book present only in rollups keeps sessions = 0 — the
+// rollup stores no per-book session count); streakDays walks from today
+// across raw days and rollup dayMasks, so a streak spanning rolled-up months
+// still reads true. The 14-day window, today/week buckets and the current
+// month's calendar grid stay raw-only (the raw store always covers them).
+ReadingStatsSummary aggregateReadingStatsWithRollups(const std::vector<ReadingSessionRecord>& records,
+                                                     const std::vector<ReadingStatsMonthRollup>& rollups,
+                                                     int64_t nowEpoch, int32_t tzOffsetSec);
+
+// Yearly aggregate (stats v2, derived — never persisted).
+struct ReadingStatsYearSummary {
+  uint16_t year = 0;
+  uint32_t totalSeconds = 0;
+  uint32_t sessionCount = 0;
+  uint16_t distinctBooks = 0;
+  uint16_t maxStreakDays = 0;                     // longest run of reading days, stitched across months
+  std::vector<ReadingStatsMonthBook> topBooks;    // up to 10, seconds descending
+};
+
+// Builds the year's aggregate from its rollup months plus the raw records of
+// the year's not-yet-rolled months (the current/previous month window).
+// Months present in `rollups` are authoritative: raw rows of such a month
+// are skipped (belt and braces against double counting a torn rollover).
+ReadingStatsYearSummary buildYearSummary(uint16_t year, const std::vector<ReadingStatsMonthRollup>& rollups,
+                                         const std::vector<ReadingSessionRecord>& records, int32_t tzOffsetSec);
+
+// Growth between two totals in tenths of a percent: pctX10 = 125 means
+// "+12.5%", -500 means "-50.0%". False when base == 0 (the UI hides the
+// figure — no meaningful baseline).
+bool readingStatsGrowthPctX10(uint32_t current, uint32_t base, int32_t& pctX10);
+
 class ReadingStatsStore {
  public:
   static ReadingStatsStore& getInstance() {
@@ -113,6 +204,16 @@ class ReadingStatsStore {
   bool updatePath(const std::string& oldPath, const std::string& newPath);
   // Reads the whole store and aggregates it for the screen.
   bool loadSummary(int64_t nowEpoch, int32_t tzOffsetSec, ReadingStatsSummary& out);
+  // Monthly rollups (stats v2). loadMonthRollups returns false when the file
+  // is absent or unparsable (out is empty either way); storeMonthRollups
+  // rewrites the file through temp+rename like the session store.
+  bool loadMonthRollups(std::vector<ReadingStatsMonthRollup>& out);
+  bool storeMonthRollups(const std::vector<ReadingStatsMonthRollup>& rollups);
+  // Raw records + monthly rollups for the history screens, after running the
+  // completed-month rollover (so the raw window invariant holds). False when
+  // neither store exists.
+  bool loadHistory(int64_t nowEpoch, int32_t tzOffsetSec, std::vector<ReadingSessionRecord>& recordsOut,
+                   std::vector<ReadingStatsMonthRollup>& rollupsOut);
 
  private:
   ReadingStatsStore() = default;

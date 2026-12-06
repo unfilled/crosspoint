@@ -17,6 +17,13 @@ constexpr size_t HEADER_BYTES = 8;       // "RSB1" + u32 version
 constexpr size_t RECORD_FIXED = 20;      // fields below, little-endian
 constexpr uint16_t MAX_PATH_BYTES = 512;
 
+// Monthly rollup store (RSM1, stats v2): one record per completed month.
+constexpr char MONTHLY_PATH[] = "/.crosspoint/reading_stats_monthly.bin";
+constexpr char MONTHLY_TMP_PATH[] = "/.crosspoint/reading_stats_monthly.tmp";
+constexpr uint32_t MONTHLY_FORMAT_VERSION = 1;
+constexpr size_t MONTHLY_RECORD_FIXED = 20;  // fields below, little-endian
+constexpr size_t MONTHLY_BOOK_FIXED = 6;     // u32 seconds + u16 pathLen
+
 void putU16(uint8_t* p, const uint16_t v) {
   p[0] = static_cast<uint8_t>(v);
   p[1] = static_cast<uint8_t>(v >> 8);
@@ -200,6 +207,79 @@ int32_t localDayIndex(const int64_t epoch, const int32_t tzOffsetSec) {
   return readingStatsLocalDayIndex(epoch, tzOffsetSec);
 }
 
+// Local (year, month) of an epoch — the shared header inline.
+std::pair<uint16_t, uint8_t> localYearMonth(const int64_t epoch, const int32_t tzOffsetSec) {
+  return readingStatsLocalYearMonth(epoch, tzOffsetSec);
+}
+
+// Stats v2 rollover: folds raw records of months older than the previous
+// one into the RSM1 rollup store and rewrites the raw store without them
+// (raw data covers the current and previous month only — the rollup file
+// carries the history). Runs from loadSummary, so the once-a-month cost is
+// paid with the same load that used to compact. `rollups` is the freshly
+// loaded rollup list (in/out): it is updated only when the rollover fully
+// commits, so the caller never aggregates rollups whose write failed (that
+// would double-count against the still-present raw rows). Idempotent: a
+// month already present in the rollup store is never merged again — its raw
+// rows are just dropped. That trades a theoretical clock-set-backwards loss
+// for guaranteed no-double-count when the raw-store rewrite fails after the
+// rollup write. Other failures leave the stores untouched as far as
+// possible; the rollover then retries on the next load.
+void rolloverCompletedMonths(std::vector<ReadingSessionRecord>& records,
+                             std::vector<ReadingStatsMonthRollup>& rollups, const int64_t nowEpoch,
+                             const int32_t tzOffsetSec) {
+  if (nowEpoch <= 0) return;  // wall clock not trusted: no month boundary
+  const auto [curYear, curMonth] = localYearMonth(nowEpoch, tzOffsetSec);
+  const uint16_t prevYear = curMonth == 1 ? curYear - 1 : curYear;
+  const uint8_t prevMonth = curMonth == 1 ? 12 : curMonth - 1;
+
+  auto isOld = [&](const int64_t epoch) {
+    const auto [y, m] = localYearMonth(epoch, tzOffsetSec);
+    return y < prevYear || (y == prevYear && m < prevMonth);
+  };
+  std::set<std::pair<uint16_t, uint8_t>> oldMonths;
+  for (const auto& rec : records) {
+    if (isOld(rec.startEpoch)) oldMonths.insert(localYearMonth(rec.startEpoch, tzOffsetSec));
+  }
+  if (oldMonths.empty()) return;
+
+  // Working copy: published to the caller only when the rollover commits.
+  std::vector<ReadingStatsMonthRollup> updated = rollups;
+  bool rollupsChanged = false;
+  for (const auto& [y, m] : oldMonths) {
+    const auto existing = std::find_if(updated.begin(), updated.end(),
+                                       [&](const ReadingStatsMonthRollup& r) { return r.year == y && r.month == m; });
+    if (existing != updated.end()) {
+      LOG_DBG("STATS", "month %u-%02u already rolled up, dropping raw rows", y, m);
+      continue;
+    }
+    updated.push_back(buildMonthRollup(records, y, m, tzOffsetSec));
+    rollupsChanged = true;
+  }
+  if (rollupsChanged) {
+    std::sort(updated.begin(), updated.end(), [](const ReadingStatsMonthRollup& a, const ReadingStatsMonthRollup& b) {
+      return a.year != b.year ? a.year < b.year : a.month < b.month;
+    });
+    // Rollup first: if this write fails the raw store stays untouched and
+    // the rollover retries next load.
+    if (!ReadingStatsStore::getInstance().storeMonthRollups(updated)) return;
+  }
+
+  std::vector<ReadingSessionRecord> kept;
+  kept.reserve(records.size());
+  for (const auto& rec : records) {
+    if (!isOld(rec.startEpoch)) kept.push_back(rec);
+  }
+  if (!writeStoreRecords(kept)) {
+    LOG_ERR("STATS", "cannot drop rolled-up raw rows");  // harmless: skipped on the next load
+    return;
+  }
+  LOG_DBG("STATS", "rolled up %u months, raw rows %u -> %u", static_cast<unsigned>(oldMonths.size()),
+          static_cast<unsigned>(records.size()), static_cast<unsigned>(kept.size()));
+  records.swap(kept);
+  rollups.swap(updated);
+}
+
 }  // namespace
 
 ReadingStatsSummary aggregateReadingStats(const std::vector<ReadingSessionRecord>& records, const int64_t nowEpoch,
@@ -298,6 +378,305 @@ ReadingStatsSummary aggregateReadingStats(const std::vector<ReadingSessionRecord
   return summary;
 }
 
+std::vector<uint8_t> serializeMonthRollups(const std::vector<ReadingStatsMonthRollup>& rollups) {
+  std::vector<uint8_t> out;
+  auto put16 = [&out](const uint16_t v) {
+    out.push_back(static_cast<uint8_t>(v));
+    out.push_back(static_cast<uint8_t>(v >> 8));
+  };
+  auto put32 = [&out](const uint32_t v) {
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+  };
+  const uint8_t magic[4] = {'R', 'S', 'M', '1'};
+  out.insert(out.end(), magic, magic + 4);
+  put32(MONTHLY_FORMAT_VERSION);
+  for (const auto& r : rollups) {
+    put16(r.year);
+    out.push_back(r.month);
+    out.push_back(0);  // reserved
+    put32(r.totalSeconds);
+    put32(r.sessionCount);
+    put32(r.dayMask);
+    const uint16_t bookCount =
+        static_cast<uint16_t>(r.books.size() > 0xFFFF ? 0xFFFF : r.books.size());
+    put16(r.maxStreakDays);
+    put16(bookCount);
+    for (size_t i = 0; i < bookCount; ++i) {
+      const auto& b = r.books[i];
+      put32(b.seconds);
+      const uint16_t pathLen =
+          static_cast<uint16_t>(b.path.size() > MAX_PATH_BYTES ? MAX_PATH_BYTES : b.path.size());
+      put16(pathLen);
+      out.insert(out.end(), b.path.data(), b.path.data() + pathLen);
+    }
+  }
+  return out;
+}
+
+bool parseMonthRollups(const uint8_t* data, const size_t size, std::vector<ReadingStatsMonthRollup>& out) {
+  out.clear();
+  if (data == nullptr || size < HEADER_BYTES) return false;
+  if (std::memcmp(data, "RSM1", 4) != 0 || getU32(data + 4) != MONTHLY_FORMAT_VERSION) return false;
+  size_t pos = HEADER_BYTES;
+  std::vector<ReadingStatsMonthRollup> parsed;
+  while (pos < size) {
+    if (size - pos < MONTHLY_RECORD_FIXED) return false;
+    ReadingStatsMonthRollup r;
+    r.year = getU16(data + pos);
+    r.month = data[pos + 2];  // data[pos + 3] is reserved
+    r.totalSeconds = getU32(data + pos + 4);
+    r.sessionCount = getU32(data + pos + 8);
+    r.dayMask = getU32(data + pos + 12);
+    r.maxStreakDays = getU16(data + pos + 16);
+    const uint16_t bookCount = getU16(data + pos + 18);
+    pos += MONTHLY_RECORD_FIXED;
+    if (r.month < 1 || r.month > 12) return false;
+    for (uint16_t i = 0; i < bookCount; ++i) {
+      if (size - pos < MONTHLY_BOOK_FIXED) return false;
+      ReadingStatsMonthBook b;
+      b.seconds = getU32(data + pos);
+      const uint16_t pathLen = getU16(data + pos + 4);
+      pos += MONTHLY_BOOK_FIXED;
+      if (pathLen == 0 || pathLen > MAX_PATH_BYTES || size - pos < pathLen) return false;
+      b.path.assign(reinterpret_cast<const char*>(data + pos), pathLen);
+      pos += pathLen;
+      r.books.push_back(std::move(b));
+    }
+    parsed.push_back(std::move(r));
+  }
+  out.swap(parsed);
+  return true;
+}
+
+uint8_t readingStatsDaysInMonth(const uint16_t year, const uint8_t month) {
+  static constexpr uint8_t MONTH_LEN[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (month < 1 || month > 12) return 0;
+  if (month == 2) {
+    const bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    return leap ? 29 : 28;
+  }
+  return MONTH_LEN[month - 1];
+}
+
+uint16_t readingStatsMaxStreakFromMask(const uint32_t dayMask, const uint8_t daysInMonth) {
+  uint16_t best = 0;
+  uint16_t run = 0;
+  for (uint8_t i = 0; i < daysInMonth; ++i) {
+    if (dayMask & (1u << i)) {
+      ++run;
+      if (run > best) best = run;
+    } else {
+      run = 0;
+    }
+  }
+  return best;
+}
+
+ReadingStatsMonthRollup buildMonthRollup(const std::vector<ReadingSessionRecord>& records, const uint16_t year,
+                                         const uint8_t month, const int32_t tzOffsetSec) {
+  ReadingStatsMonthRollup r;
+  r.year = year;
+  r.month = month;
+  std::map<std::string, uint32_t> byBook;
+  for (const auto& rec : records) {
+    // gmtime of the tz-shifted epoch reads as the local wall clock (same
+    // trick as the day index: no dependence on the process timezone).
+    const time_t shifted = rec.startEpoch + tzOffsetSec;
+    struct tm local {};
+    gmtime_r(&shifted, &local);
+    if (static_cast<uint16_t>(local.tm_year + 1900) != year || static_cast<uint8_t>(local.tm_mon + 1) != month) {
+      continue;
+    }
+    r.totalSeconds += rec.durationSec;
+    ++r.sessionCount;
+    byBook[rec.bookPath] += rec.durationSec;
+    r.dayMask |= 1u << (local.tm_mday - 1);
+  }
+  r.maxStreakDays = readingStatsMaxStreakFromMask(r.dayMask, readingStatsDaysInMonth(year, month));
+  r.books.reserve(byBook.size());
+  for (const auto& [path, seconds] : byBook) r.books.push_back({path, seconds});
+  std::sort(r.books.begin(), r.books.end(), [](const ReadingStatsMonthBook& a, const ReadingStatsMonthBook& b) {
+    if (a.seconds != b.seconds) return a.seconds > b.seconds;
+    return a.path < b.path;
+  });
+  return r;
+}
+
+ReadingStatsSummary aggregateReadingStatsWithRollups(const std::vector<ReadingSessionRecord>& records,
+                                                     const std::vector<ReadingStatsMonthRollup>& rollups,
+                                                     const int64_t nowEpoch, const int32_t tzOffsetSec) {
+  ReadingStatsSummary summary = aggregateReadingStats(records, nowEpoch, tzOffsetSec);
+  if (nowEpoch <= 0 || rollups.empty()) return summary;
+
+  for (const auto& r : rollups) {
+    summary.totalSeconds += r.totalSeconds;
+    summary.sessions += r.sessionCount;
+  }
+
+  // Exact union of the raw and rollup per-book maps.
+  std::map<std::string, ReadingStatsBook> byBook;
+  for (const auto& rec : records) {
+    auto& book = byBook[rec.bookPath];
+    if (book.path.empty()) book.path = rec.bookPath;
+    book.seconds += rec.durationSec;
+    ++book.sessions;
+  }
+  for (const auto& r : rollups) {
+    for (const auto& b : r.books) {
+      auto& book = byBook[b.path];
+      if (book.path.empty()) book.path = b.path;
+      book.seconds += b.seconds;  // sessions stay raw-only: rollups store no per-book session count
+    }
+  }
+  summary.distinctBooks = static_cast<uint32_t>(byBook.size());
+  summary.topBooks.clear();
+  summary.topBooks.reserve(byBook.size() < 10 ? byBook.size() : 10);
+  for (auto& [path, book] : byBook) summary.topBooks.push_back(std::move(book));
+  auto& top = summary.topBooks;
+  std::sort(top.begin(), top.end(), [](const ReadingStatsBook& a, const ReadingStatsBook& b) {
+    if (a.seconds != b.seconds) return a.seconds > b.seconds;
+    return a.path < b.path;
+  });
+  if (top.size() > 10) top.resize(10);
+
+  // Streak across the raw/rollup boundary: walk back day by day, taking raw
+  // reading days first and falling back to the month's rollup dayMask. The
+  // local date of a day index is gmtime(dayIndex * 86400) — the index already
+  // counts local days, so no tz math is needed here.
+  {
+    std::set<int32_t> rawDays;
+    for (const auto& rec : records) rawDays.insert(readingStatsLocalDayIndex(rec.startEpoch, tzOffsetSec));
+    auto hasReading = [&](const int32_t day) {
+      if (rawDays.count(day) > 0) return true;
+      const time_t midnight = static_cast<time_t>(day) * 86400;
+      struct tm local {};
+      gmtime_r(&midnight, &local);
+      const uint16_t y = static_cast<uint16_t>(local.tm_year + 1900);
+      const uint8_t m = static_cast<uint8_t>(local.tm_mon + 1);
+      for (const auto& r : rollups) {
+        if (r.year == y && r.month == m) return (r.dayMask & (1u << (local.tm_mday - 1))) != 0;
+      }
+      return false;
+    };
+    const int32_t today = readingStatsLocalDayIndex(nowEpoch, tzOffsetSec);
+    int32_t day = today;
+    if (!hasReading(day)) --day;  // today not started yet: count through yesterday
+    uint32_t streak = 0;
+    while (hasReading(day)) {
+      ++streak;
+      --day;
+    }
+    summary.streakDays = static_cast<uint16_t>(streak > 0xFFFF ? 0xFFFF : streak);
+  }
+  return summary;
+}
+
+ReadingStatsYearSummary buildYearSummary(const uint16_t year, const std::vector<ReadingStatsMonthRollup>& rollups,
+                                         const std::vector<ReadingSessionRecord>& records,
+                                         const int32_t tzOffsetSec) {
+  ReadingStatsYearSummary y;
+  y.year = year;
+  std::map<std::string, uint32_t> byBook;
+  std::map<uint8_t, uint32_t> masks;  // month (1..12) -> reading-day mask
+
+  for (const auto& r : rollups) {
+    if (r.year != year) continue;
+    y.totalSeconds += r.totalSeconds;
+    y.sessionCount += r.sessionCount;
+    masks[r.month] |= r.dayMask;
+    for (const auto& b : r.books) byBook[b.path] += b.seconds;
+  }
+  for (const auto& rec : records) {
+    const auto [ry, rm] = localYearMonth(rec.startEpoch, tzOffsetSec);
+    if (ry != year) continue;
+    const bool rolled = std::any_of(rollups.begin(), rollups.end(), [&](const ReadingStatsMonthRollup& r) {
+      return r.year == year && r.month == rm;
+    });
+    if (rolled) continue;  // the rollup month is authoritative
+    y.totalSeconds += rec.durationSec;
+    ++y.sessionCount;
+    byBook[rec.bookPath] += rec.durationSec;
+    const time_t shifted = rec.startEpoch + tzOffsetSec;
+    struct tm local {};
+    gmtime_r(&shifted, &local);
+    masks[rm] |= 1u << (local.tm_mday - 1);
+  }
+
+  y.distinctBooks = static_cast<uint16_t>(byBook.size() > 0xFFFF ? 0xFFFF : byBook.size());
+  y.topBooks.reserve(byBook.size() < 10 ? byBook.size() : 10);
+  for (const auto& [path, seconds] : byBook) y.topBooks.push_back({path, seconds});
+  std::sort(y.topBooks.begin(), y.topBooks.end(), [](const ReadingStatsMonthBook& a, const ReadingStatsMonthBook& b) {
+    if (a.seconds != b.seconds) return a.seconds > b.seconds;
+    return a.path < b.path;
+  });
+  if (y.topBooks.size() > 10) y.topBooks.resize(10);
+
+  // Longest run of reading days within the year, stitched across month
+  // boundaries (a month without data breaks the run).
+  uint16_t best = 0;
+  uint16_t run = 0;
+  for (uint8_t m = 1; m <= 12; ++m) {
+    const auto it = masks.find(m);
+    const uint32_t mask = it != masks.end() ? it->second : 0;
+    const uint8_t days = readingStatsDaysInMonth(year, m);
+    for (uint8_t d = 0; d < days; ++d) {
+      if (mask & (1u << d)) {
+        ++run;
+        if (run > best) best = run;
+      } else {
+        run = 0;
+      }
+    }
+  }
+  y.maxStreakDays = best;
+  return y;
+}
+
+bool readingStatsGrowthPctX10(const uint32_t current, const uint32_t base, int32_t& pctX10) {
+  if (base == 0) return false;
+  pctX10 = static_cast<int32_t>(static_cast<int64_t>(current) * 1000 / base) - 1000;
+  return true;
+}
+
+bool ReadingStatsStore::loadMonthRollups(std::vector<ReadingStatsMonthRollup>& out) {
+  out.clear();
+  HalFile in;
+  if (!Storage.openFileForRead("STATS", MONTHLY_PATH, in)) return false;
+  const size_t size = in.size();
+  std::vector<uint8_t> bytes(size);
+  // Guard the zero-size case: an empty vector's data() may be null.
+  const bool read = size == 0 || in.read(bytes.data(), size) == static_cast<int>(size);
+  in.close();
+  if (!read || !parseMonthRollups(bytes.data(), bytes.size(), out)) {
+    LOG_ERR("STATS", "unknown monthly rollup format, ignoring");
+    out.clear();
+    return false;
+  }
+  return true;
+}
+
+bool ReadingStatsStore::storeMonthRollups(const std::vector<ReadingStatsMonthRollup>& rollups) {
+  const std::vector<uint8_t> bytes = serializeMonthRollups(rollups);
+  HalFile out;
+  if (!Storage.openFileForWrite("STATS", MONTHLY_TMP_PATH, out)) {
+    LOG_ERR("STATS", "cannot open temp monthly store");
+    return false;
+  }
+  const bool ok = out.write(bytes.data(), bytes.size()) == bytes.size();
+  out.close();
+  if (!ok) {
+    Storage.remove(MONTHLY_TMP_PATH);
+    return false;
+  }
+  Storage.remove(MONTHLY_PATH);
+  if (!Storage.rename(MONTHLY_TMP_PATH, MONTHLY_PATH)) {
+    LOG_ERR("STATS", "cannot replace monthly store");
+    Storage.remove(MONTHLY_TMP_PATH);
+    return false;
+  }
+  return true;
+}
+
 bool ReadingStatsStore::addSession(const std::string& bookPath, const int64_t startEpoch, const uint32_t durationSec,
                                    const uint16_t startProgressBp, const uint16_t endProgressBp) {
   if (bookPath.empty() || startEpoch <= 0 || durationSec == 0) return false;
@@ -339,23 +718,40 @@ bool ReadingStatsStore::updatePath(const std::string& oldPath, const std::string
   return rewriteStore(nullptr, oldPath.c_str(), newPath.c_str());
 }
 
+bool ReadingStatsStore::loadHistory(const int64_t nowEpoch, const int32_t tzOffsetSec,
+                                    std::vector<ReadingSessionRecord>& recordsOut,
+                                    std::vector<ReadingStatsMonthRollup>& rollupsOut) {
+  recordsOut.clear();
+  rollupsOut.clear();
+  HalFile in;
+  const bool haveRaw = Storage.openFileForRead("STATS", STATS_PATH, in);
+  if (haveRaw) {
+    if (headerLooksValid(in)) {
+      ReadingSessionRecord rec;
+      while (readRecord(in, rec)) recordsOut.push_back(std::move(rec));
+    } else {
+      LOG_ERR("STATS", "unknown store format, ignoring");
+    }
+    in.close();
+  }
+  loadMonthRollups(rollupsOut);  // absent or corrupt reads as empty (already logged)
+  if (!haveRaw && rollupsOut.empty()) return false;
+  // Fold newly completed months into the rollup store and shrink the raw
+  // window; updates rollupsOut only on a committed rollover.
+  rolloverCompletedMonths(recordsOut, rollupsOut, nowEpoch, tzOffsetSec);
+  return true;
+}
+
 bool ReadingStatsStore::loadSummary(const int64_t nowEpoch, const int32_t tzOffsetSec, ReadingStatsSummary& out) {
   out = ReadingStatsSummary{};
-  HalFile in;
-  if (!Storage.openFileForRead("STATS", STATS_PATH, in)) return false;
   std::vector<ReadingSessionRecord> records;
-  if (headerLooksValid(in)) {
-    ReadingSessionRecord rec;
-    while (readRecord(in, rec)) records.push_back(std::move(rec));
-  } else {
-    LOG_ERR("STATS", "unknown store format, ignoring");
-  }
-  in.close();
+  std::vector<ReadingStatsMonthRollup> rollups;
+  if (!loadHistory(nowEpoch, tzOffsetSec, records, rollups)) return false;
   // Bounded store: merge per-(day, book) rows once the file is large and at
   // least a quarter of it would merge away. On success `records` becomes the
   // merged set, so the summary matches the rewritten file (session count
   // included).
   compactStore(records, tzOffsetSec);
-  out = aggregateReadingStats(records, nowEpoch, tzOffsetSec);
+  out = aggregateReadingStatsWithRollups(records, rollups, nowEpoch, tzOffsetSec);
   return true;
 }
