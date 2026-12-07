@@ -119,6 +119,7 @@ void ReadingStatsActivity::provideRow(void* ctx, const uint16_t index, fui::List
   const auto* self = static_cast<const ReadingStatsActivity*>(ctx);
   if (index >= self->rows.size()) return;
   const Row& row = self->rows[index];
+  item.actionValue = static_cast<int16_t>(index);  // row tap dispatches ACTION_ROW with this value
   item.label = row.label.c_str();
   if (!row.value.empty()) item.value = row.value.c_str();
   if (!row.heading.empty()) item.sectionHeading = row.heading.c_str();

@@ -42,9 +42,9 @@ void appendGrowth(const uint32_t current, const uint32_t base, char* buf, const 
   const char* sign = pctX10 < 0 ? "-" : "+";
   const uint32_t abs10 = static_cast<uint32_t>(pctX10 < 0 ? -pctX10 : pctX10);
   if (abs10 % 10 == 0) {
-    snprintf(buf + len, bufSize - len, "%s%s%u%%", len == 0 ? "" : " ", sign, static_cast<unsigned>(abs10 / 10));
+    snprintf(buf + len, bufSize - len, "%s(%s%u%%)", len == 0 ? "" : " ", sign, static_cast<unsigned>(abs10 / 10));
   } else {
-    snprintf(buf + len, bufSize - len, "%s%s%u.%u%%", len == 0 ? "" : " ", sign, static_cast<unsigned>(abs10 / 10),
+    snprintf(buf + len, bufSize - len, "%s(%s%u.%u%%)", len == 0 ? "" : " ", sign, static_cast<unsigned>(abs10 / 10),
              static_cast<unsigned>(abs10 % 10));
   }
 }
@@ -134,7 +134,7 @@ void ReadingHistoryActivity::buildOverview(const int64_t now, const int32_t tz) 
       Row monthRow;
       monthRow.label = std::string("  ") + monthName(r.month);
       monthRow.value = value;
-      monthRow.subtitle = subtitle;
+      monthRow.subtitle = std::string("  ") + subtitle;  // keep the book count under the month name
       monthRow.rowYear = r.year;
       monthRow.rowMonth = r.month;
       monthRow.navigable = true;
@@ -269,6 +269,7 @@ void ReadingHistoryActivity::provideRow(void* ctx, const uint16_t index, fui::Li
   const auto* self = static_cast<const ReadingHistoryActivity*>(ctx);
   if (index >= self->rows.size()) return;
   const Row& row = self->rows[index];
+  item.actionValue = static_cast<int16_t>(index);  // row tap dispatches ACTION_ROW with this value
   item.label = row.label.c_str();
   if (!row.value.empty()) item.value = row.value.c_str();
   if (!row.subtitle.empty()) item.subtitle = row.subtitle.c_str();
