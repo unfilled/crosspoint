@@ -154,17 +154,13 @@ ReadingStatsMonthRollup buildMonthRollup(const std::vector<ReadingSessionRecord>
 uint8_t readingStatsDaysInMonth(uint16_t year, uint8_t month);
 uint16_t readingStatsMaxStreakFromMask(uint32_t dayMask, uint8_t daysInMonth);
 
-// Combined aggregation (host-testable): the plain raw-records summary with
-// the completed-month rollups merged in. totalSeconds / sessions gain the
-// rollup sums; distinctBooks / topBooks are exact unions of raw and rollup
-// per-book maps (a book present only in rollups keeps sessions = 0 — the
-// rollup stores no per-book session count); streakDays walks from today
-// across raw days and rollup dayMasks, so a streak spanning rolled-up months
-// still reads true. The 14-day window, today/week buckets and the current
-// month's calendar grid stay raw-only (the raw store always covers them).
-ReadingStatsSummary aggregateReadingStatsWithRollups(const std::vector<ReadingSessionRecord>& records,
-                                                     const std::vector<ReadingStatsMonthRollup>& rollups,
-                                                     int64_t nowEpoch, int32_t tzOffsetSec);
+// Current reading streak (host-testable): consecutive local days with
+// reading, counting back from today through the raw records, then through the
+// rollup dayMasks for days older than the raw window — a streak spanning
+// rolled-up months still reads true.
+uint16_t readingStatsCurrentStreak(const std::vector<ReadingSessionRecord>& records,
+                                   const std::vector<ReadingStatsMonthRollup>& rollups, int64_t nowEpoch,
+                                   int32_t tzOffsetSec);
 
 // Yearly aggregate (stats v2, derived — never persisted).
 struct ReadingStatsYearSummary {
@@ -202,7 +198,9 @@ class ReadingStatsStore {
                   uint16_t endProgressBp);
   // Re-point rows after a book rename (called from the file browser).
   bool updatePath(const std::string& oldPath, const std::string& newPath);
-  // Reads the whole store and aggregates it for the screen.
+  // Reads the raw store, runs the completed-month rollover and aggregates
+  // the raw window (current + previous month) for the summary screen;
+  // streakDays is stitched into the rollups so long streaks stay true.
   bool loadSummary(int64_t nowEpoch, int32_t tzOffsetSec, ReadingStatsSummary& out);
   // Monthly rollups (stats v2). loadMonthRollups returns false when the file
   // is absent or unparsable (out is empty either way); storeMonthRollups

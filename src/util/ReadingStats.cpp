@@ -502,73 +502,39 @@ ReadingStatsMonthRollup buildMonthRollup(const std::vector<ReadingSessionRecord>
   return r;
 }
 
-ReadingStatsSummary aggregateReadingStatsWithRollups(const std::vector<ReadingSessionRecord>& records,
-                                                     const std::vector<ReadingStatsMonthRollup>& rollups,
-                                                     const int64_t nowEpoch, const int32_t tzOffsetSec) {
-  ReadingStatsSummary summary = aggregateReadingStats(records, nowEpoch, tzOffsetSec);
-  if (nowEpoch <= 0 || rollups.empty()) return summary;
-
-  for (const auto& r : rollups) {
-    summary.totalSeconds += r.totalSeconds;
-    summary.sessions += r.sessionCount;
-  }
-
-  // Exact union of the raw and rollup per-book maps.
-  std::map<std::string, ReadingStatsBook> byBook;
-  for (const auto& rec : records) {
-    auto& book = byBook[rec.bookPath];
-    if (book.path.empty()) book.path = rec.bookPath;
-    book.seconds += rec.durationSec;
-    ++book.sessions;
-  }
-  for (const auto& r : rollups) {
-    for (const auto& b : r.books) {
-      auto& book = byBook[b.path];
-      if (book.path.empty()) book.path = b.path;
-      book.seconds += b.seconds;  // sessions stay raw-only: rollups store no per-book session count
+// Current reading streak (host-testable): consecutive local days with
+// reading, counting back from today (a not-yet-started today counts through
+// yesterday). Raw days answer first; days older than the raw window fall back
+// to the month's rollup dayMask, so a streak spanning rolled-up months reads
+// true. The local date of a day index is gmtime(dayIndex * 86400) — the index
+// already counts local days, so no tz math is needed for the mask lookup.
+uint16_t readingStatsCurrentStreak(const std::vector<ReadingSessionRecord>& records,
+                                   const std::vector<ReadingStatsMonthRollup>& rollups, const int64_t nowEpoch,
+                                   const int32_t tzOffsetSec) {
+  if (nowEpoch <= 0) return 0;
+  std::set<int32_t> rawDays;
+  for (const auto& rec : records) rawDays.insert(readingStatsLocalDayIndex(rec.startEpoch, tzOffsetSec));
+  auto hasReading = [&](const int32_t day) {
+    if (rawDays.count(day) > 0) return true;
+    const time_t midnight = static_cast<time_t>(day) * 86400;
+    struct tm local {};
+    gmtime_r(&midnight, &local);
+    const uint16_t y = static_cast<uint16_t>(local.tm_year + 1900);
+    const uint8_t m = static_cast<uint8_t>(local.tm_mon + 1);
+    for (const auto& r : rollups) {
+      if (r.year == y && r.month == m) return (r.dayMask & (1u << (local.tm_mday - 1))) != 0;
     }
+    return false;
+  };
+  const int32_t today = readingStatsLocalDayIndex(nowEpoch, tzOffsetSec);
+  int32_t day = today;
+  if (!hasReading(day)) --day;  // today not started yet: count through yesterday
+  uint32_t streak = 0;
+  while (hasReading(day)) {
+    ++streak;
+    --day;
   }
-  summary.distinctBooks = static_cast<uint32_t>(byBook.size());
-  summary.topBooks.clear();
-  summary.topBooks.reserve(byBook.size() < 10 ? byBook.size() : 10);
-  for (auto& [path, book] : byBook) summary.topBooks.push_back(std::move(book));
-  auto& top = summary.topBooks;
-  std::sort(top.begin(), top.end(), [](const ReadingStatsBook& a, const ReadingStatsBook& b) {
-    if (a.seconds != b.seconds) return a.seconds > b.seconds;
-    return a.path < b.path;
-  });
-  if (top.size() > 10) top.resize(10);
-
-  // Streak across the raw/rollup boundary: walk back day by day, taking raw
-  // reading days first and falling back to the month's rollup dayMask. The
-  // local date of a day index is gmtime(dayIndex * 86400) — the index already
-  // counts local days, so no tz math is needed here.
-  {
-    std::set<int32_t> rawDays;
-    for (const auto& rec : records) rawDays.insert(readingStatsLocalDayIndex(rec.startEpoch, tzOffsetSec));
-    auto hasReading = [&](const int32_t day) {
-      if (rawDays.count(day) > 0) return true;
-      const time_t midnight = static_cast<time_t>(day) * 86400;
-      struct tm local {};
-      gmtime_r(&midnight, &local);
-      const uint16_t y = static_cast<uint16_t>(local.tm_year + 1900);
-      const uint8_t m = static_cast<uint8_t>(local.tm_mon + 1);
-      for (const auto& r : rollups) {
-        if (r.year == y && r.month == m) return (r.dayMask & (1u << (local.tm_mday - 1))) != 0;
-      }
-      return false;
-    };
-    const int32_t today = readingStatsLocalDayIndex(nowEpoch, tzOffsetSec);
-    int32_t day = today;
-    if (!hasReading(day)) --day;  // today not started yet: count through yesterday
-    uint32_t streak = 0;
-    while (hasReading(day)) {
-      ++streak;
-      --day;
-    }
-    summary.streakDays = static_cast<uint16_t>(streak > 0xFFFF ? 0xFFFF : streak);
-  }
-  return summary;
+  return static_cast<uint16_t>(streak > 0xFFFF ? 0xFFFF : streak);
 }
 
 ReadingStatsYearSummary buildYearSummary(const uint16_t year, const std::vector<ReadingStatsMonthRollup>& rollups,
@@ -752,6 +718,12 @@ bool ReadingStatsStore::loadSummary(const int64_t nowEpoch, const int32_t tzOffs
   // merged set, so the summary matches the rewritten file (session count
   // included).
   compactStore(records, tzOffsetSec);
-  out = aggregateReadingStatsWithRollups(records, rollups, nowEpoch, tzOffsetSec);
+  // The summary screen is the raw 2-month window, as its title says: totals,
+  // per-day rows and top books come from the raw records only; the full
+  // history lives on the history screens. streakDays is the one exception —
+  // the current run is window-independent, so it stitches into the rollup
+  // dayMasks beyond the raw window.
+  out = aggregateReadingStats(records, nowEpoch, tzOffsetSec);
+  out.streakDays = readingStatsCurrentStreak(records, rollups, nowEpoch, tzOffsetSec);
   return true;
 }

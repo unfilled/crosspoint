@@ -631,11 +631,12 @@ TEST_F(StoreTest, RolloverFoldsCompletedMonthsIntoTheRollupStore) {
   EXPECT_EQ(rollups[1].month, m2);
   EXPECT_EQ(rollups[1].totalSeconds, 200u);
 
-  // The raw store keeps the current + previous month only; the summary
-  // merges both sources (raw 900 s / 2 sessions + rollups 600 s / 3).
-  EXPECT_EQ(s.sessions, 5u);
-  EXPECT_EQ(s.totalSeconds, 1500u);
-  EXPECT_EQ(s.distinctBooks, 4u);
+  // The raw store keeps the current + previous month only, and the summary
+  // is exactly that raw window (the rolled-up months live on the history
+  // screens now): prev.epub 400 s + cur.epub 500 s.
+  EXPECT_EQ(s.sessions, 2u);
+  EXPECT_EQ(s.totalSeconds, 900u);
+  EXPECT_EQ(s.distinctBooks, 2u);
   ASSERT_FALSE(s.topBooks.empty());
   EXPECT_EQ(s.topBooks[0].path, "/cur.epub");
   EXPECT_EQ(s.topBooks[0].seconds, 500u);
@@ -654,8 +655,8 @@ TEST_F(StoreTest, RolloverIsIdempotent) {
   ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
   EXPECT_EQ(fake::files["/.crosspoint/reading_stats.bin"]->bytes, rawAfterFirst);
   EXPECT_EQ(fake::files["/.crosspoint/reading_stats_monthly.bin"]->bytes, rollAfterFirst);
-  EXPECT_EQ(s.sessions, 2u);        // 1 raw + 1 rolled up
-  EXPECT_EQ(s.totalSeconds, 800u);  // 500 raw + 300 rolled up
+  EXPECT_EQ(s.sessions, 1u);        // the raw window keeps only /cur.epub
+  EXPECT_EQ(s.totalSeconds, 500u);
 }
 
 TEST_F(StoreTest, RolloverKeepsStoreUntouchedWithoutOldRecords) {
@@ -694,10 +695,10 @@ TEST_F(StoreTest, AlreadyRolledMonthIsNotMergedTwice) {
   ASSERT_EQ(rollups.size(), 1u);
   EXPECT_EQ(rollups[0].totalSeconds, 777u);
   EXPECT_EQ(rollups[0].sessionCount, 5u);
-  // ...and the duplicated raw rows are gone now: the summary is the
-  // existing rollup (777 s / 5 sessions) plus the retained raw session.
-  EXPECT_EQ(s.sessions, 6u);
-  EXPECT_EQ(s.totalSeconds, 1277u);
+  // ...and the duplicated raw rows are gone now: the summary is the raw
+  // window only, i.e. just the retained current-month session.
+  EXPECT_EQ(s.sessions, 1u);
+  EXPECT_EQ(s.totalSeconds, 500u);
 }
 
 TEST_F(StoreTest, RolloverMigratesManyOldMonthsSorted) {
@@ -738,39 +739,11 @@ ReadingStatsMonthRollup rollupWith(const uint16_t year, const uint8_t month, con
   return r;
 }
 
-TEST(CombinedAggregate, TotalsAndBooksAreUnionsOfRawAndRollups) {
-  std::vector<ReadingSessionRecord> records;
-  records.push_back(rec("/a.epub", NOW - 60, 100));
-  records.push_back(rec("/b.epub", NOW - 30, 200));
-  std::vector<ReadingStatsMonthRollup> rollups;
-  rollups.push_back(rollupWith(2026, 8, 1000, 7, 0x1, {{"/b.epub", 300}, {"/c.epub", 700}}));
-
-  const auto s = aggregateReadingStatsWithRollups(records, rollups, NOW, TZ);
-  EXPECT_EQ(s.sessions, 9u);             // 2 raw + 7 rolled up
-  EXPECT_EQ(s.totalSeconds, 1300u);      // 300 raw + 1000 rolled up
-  EXPECT_EQ(s.distinctBooks, 3u);        // a (raw), b (both), c (rollup)
-  ASSERT_EQ(s.topBooks.size(), 3u);
-  EXPECT_EQ(s.topBooks[0].path, "/c.epub");
-  EXPECT_EQ(s.topBooks[0].seconds, 700u);
-  EXPECT_EQ(s.topBooks[1].path, "/b.epub");
-  EXPECT_EQ(s.topBooks[1].seconds, 500u);  // raw 200 + rollup 300
-  EXPECT_EQ(s.topBooks[2].path, "/a.epub");
-  // Raw-only buckets are untouched.
-  EXPECT_EQ(s.todaySeconds, 300u);
+TEST(CurrentStreak, EmptyWithoutReading) {
+  EXPECT_EQ(readingStatsCurrentStreak({}, {}, NOW, TZ), 0u);
 }
 
-TEST(CombinedAggregate, WithoutRollupsMatchesPlainAggregation) {
-  std::vector<ReadingSessionRecord> records;
-  records.push_back(rec("/a.epub", NOW - 60, 100));
-  const auto combined = aggregateReadingStatsWithRollups(records, {}, NOW, TZ);
-  const auto plain = aggregateReadingStats(records, NOW, TZ);
-  EXPECT_EQ(combined.sessions, plain.sessions);
-  EXPECT_EQ(combined.totalSeconds, plain.totalSeconds);
-  EXPECT_EQ(combined.streakDays, plain.streakDays);
-  EXPECT_EQ(combined.distinctBooks, plain.distinctBooks);
-}
-
-TEST(CombinedAggregate, StreakCrossesIntoRolledUpMonth) {
+TEST(CurrentStreak, CrossesIntoRolledUpMonth) {
   // NOW is locally the 15th. Raw: reading on days 1..15 of the current
   // month. Rolled-up previous month: mask with the last 3 days set. The
   // streak must walk across the boundary: 15 raw + 3 rolled up.
@@ -783,11 +756,10 @@ TEST(CombinedAggregate, StreakCrossesIntoRolledUpMonth) {
   for (int d = pmDays - 2; d <= pmDays; ++d) mask |= 1u << (d - 1);
   std::vector<ReadingStatsMonthRollup> rollups{rollupWith(py, pm, 1000, 3, mask, {{"/a.epub", 1000}})};
 
-  const auto s = aggregateReadingStatsWithRollups(records, rollups, NOW, TZ);
-  EXPECT_EQ(s.streakDays, 18u);
+  EXPECT_EQ(readingStatsCurrentStreak(records, rollups, NOW, TZ), 18u);
 }
 
-TEST(CombinedAggregate, StreakCrossesTwoRolledUpMonths) {
+TEST(CurrentStreak, CrossesTwoRolledUpMonths) {
   // Same 15 raw days; previous month fully masked, the one before with its
   // last 2 days set: 15 + pmDays + 2.
   const auto [curY, curM] = localYMof(NOW);
@@ -803,11 +775,10 @@ TEST(CombinedAggregate, StreakCrossesTwoRolledUpMonths) {
   std::vector<ReadingStatsMonthRollup> rollups{rollupWith(py, pm, 1000, 10, fullMask, {}),
                                                rollupWith(pyy, pmm, 500, 2, tailMask, {})};
 
-  const auto s = aggregateReadingStatsWithRollups(records, rollups, NOW, TZ);
-  EXPECT_EQ(s.streakDays, static_cast<uint16_t>(15 + pmDays + 2));
+  EXPECT_EQ(readingStatsCurrentStreak(records, rollups, NOW, TZ), static_cast<uint16_t>(15 + pmDays + 2));
 }
 
-TEST(CombinedAggregate, StreakStopsAtUnrolledGap) {
+TEST(CurrentStreak, StopsAtUnrolledGap) {
   // Raw days 1..15; previous month rolled up WITHOUT its last day: the walk
   // stops at the boundary, streak is the raw 15.
   const auto [curY, curM] = localYMof(NOW);
@@ -816,8 +787,7 @@ TEST(CombinedAggregate, StreakStopsAtUnrolledGap) {
   const auto [py, pm] = shiftMonths(curY, curM, -1);
   std::vector<ReadingStatsMonthRollup> rollups{rollupWith(py, pm, 1000, 3, 0x00000007u, {})};  // days 1..3 only
 
-  const auto s = aggregateReadingStatsWithRollups(records, rollups, NOW, TZ);
-  EXPECT_EQ(s.streakDays, 15u);
+  EXPECT_EQ(readingStatsCurrentStreak(records, rollups, NOW, TZ), 15u);
 }
 
 TEST_F(StoreTest, StreakSurvivesRolloverEndToEnd) {
