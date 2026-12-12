@@ -25,8 +25,10 @@
 
 ## Новый формат: RSM1 (monthly rollup)
 
-Файл `/.crosspoint/reading_stats_monthly.bin`. Заголовок: `"RSM1"` + u32 версия (=1).
-Далее записи, по одной на завершённый месяц, отсортированные по (year, month):
+Файл `/.crosspoint/reading_stats_monthly.bin`. Заголовок: `"RSM1"` + u32 версия.
+Далее записи, по одной на завершённый месяц, отсортированные по (year, month).
+Реализованный layout (11.12, v2 — с флагом finished на книгу; v1 был без
+flags-байта, парсер читает обе версии, файл мигрирует при первом чтении):
 
 ```
 u16 year
@@ -34,13 +36,12 @@ u8  month            (1..12)
 u8  reserved0
 u32 totalSeconds
 u32 sessionCount
-u16 distinctBooks
-u16 maxStreakDays
 u32 dayMask          (бит i = чтение в (i+1)-е число месяца, i = 0..30)
+u16 maxStreakDays
 u16 bookCount
-u16 reserved1
 // далее bookCount записей:
 //   u32 seconds
+//   u8  flags            (бит 0 = книга дошла до 100% в этом месяце)   [v2]
 //   u16 pathLen
 //   char path[pathLen]   (полный путь, как в RSB1)
 ```

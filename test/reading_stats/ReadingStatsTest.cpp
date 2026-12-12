@@ -207,6 +207,22 @@ TEST(ReadingStatsAggregate, TodayBooksPerBookMinutes) {
 
 // ------------------------------------------------------------- store (fake FS) ---
 
+TEST(ReadingStatsAggregate, FinishedBooksCountsDistinctComplete) {
+  // A book counts once no matter how many sessions ended at 100%; 99.99% is
+  // not finished.
+  auto a1 = rec("/a.epub", NOW - 120, 60);
+  a1.endProgressBp = 10000;
+  auto a2 = rec("/a.epub", NOW - 60, 60);  // default 200 bp: same book, still one
+  auto b = rec("/b.epub", NOW - 60, 60);
+  b.endProgressBp = 9999;
+  auto c = rec("/c.epub", NOW - 60, 60);
+  c.endProgressBp = 10000;
+
+  const auto s = aggregateReadingStats({a1, a2, b, c}, NOW, TZ);
+  EXPECT_EQ(s.distinctBooks, 3u);
+  EXPECT_EQ(s.finishedBooks, 2u);
+}
+
 TEST_F(StoreTest, AddSessionsRoundTripsThroughTheFile) {
   auto& store = ReadingStatsStore::getInstance();
   ASSERT_TRUE(store.addSession("/a.epub", NOW - 60, 120, 0, 100));
@@ -374,6 +390,7 @@ void expectRollupEq(const ReadingStatsMonthRollup& a, const ReadingStatsMonthRol
   for (size_t i = 0; i < a.books.size(); ++i) {
     EXPECT_EQ(a.books[i].path, b.books[i].path);
     EXPECT_EQ(a.books[i].seconds, b.books[i].seconds);
+    EXPECT_EQ(a.books[i].finished, b.books[i].finished);
   }
 }
 
@@ -407,6 +424,61 @@ TEST(MonthRollups, RoundTripUtf8AndMaxLengthPaths) {
   ASSERT_TRUE(parseMonthRollups(bytes.data(), bytes.size(), out));
   ASSERT_EQ(out.size(), 1u);
   expectRollupEq(r, out[0]);
+}
+
+// Pre-v2 image (no per-book flags byte): proves the parser still accepts the
+// old file and the store migrates it to the current version on read.
+std::vector<uint8_t> serializeMonthRollupsV1(const std::vector<ReadingStatsMonthRollup>& rollups) {
+  std::vector<uint8_t> out;
+  auto put16 = [&out](const uint16_t v) {
+    out.push_back(static_cast<uint8_t>(v));
+    out.push_back(static_cast<uint8_t>(v >> 8));
+  };
+  auto put32 = [&out](const uint32_t v) {
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+  };
+  const uint8_t magic[4] = {'R', 'S', 'M', '1'};
+  out.insert(out.end(), magic, magic + 4);
+  put32(1);  // v1: no flags byte in book entries
+  for (const auto& r : rollups) {
+    put16(r.year);
+    out.push_back(r.month);
+    out.push_back(0);
+    put32(r.totalSeconds);
+    put32(r.sessionCount);
+    put32(r.dayMask);
+    put16(r.maxStreakDays);
+    put16(static_cast<uint16_t>(r.books.size()));
+    for (const auto& b : r.books) {
+      put32(b.seconds);
+      put16(static_cast<uint16_t>(b.path.size()));
+      out.insert(out.end(), b.path.begin(), b.path.end());
+    }
+  }
+  return out;
+}
+
+TEST(MonthRollups, RoundTripPreservesFinishedFlags) {
+  ReadingStatsMonthRollup r = rollup(2026, 10);
+  r.books[0].finished = true;
+  const auto bytes = serializeMonthRollups({r});
+  std::vector<ReadingStatsMonthRollup> out;
+  ASSERT_TRUE(parseMonthRollups(bytes.data(), bytes.size(), out));
+  ASSERT_EQ(out.size(), 1u);
+  expectRollupEq(r, out[0]);
+  EXPECT_TRUE(out[0].books[0].finished);
+  EXPECT_FALSE(out[0].books[1].finished);
+}
+
+TEST(MonthRollups, V1FileParsesWithBooksNotFinished) {
+  const std::vector<ReadingStatsMonthRollup> in{rollup(2026, 10)};
+  const auto bytes = serializeMonthRollupsV1(in);
+  std::vector<ReadingStatsMonthRollup> out;
+  ASSERT_TRUE(parseMonthRollups(bytes.data(), bytes.size(), out));
+  ASSERT_EQ(out.size(), 1u);
+  expectRollupEq(in[0], out[0]);  // every field intact; flags default to false
+  EXPECT_FALSE(out[0].books[0].finished);
+  EXPECT_FALSE(out[0].books[1].finished);
 }
 
 TEST(MonthRollups, ParseRejectsBadMagic) {
@@ -481,6 +553,27 @@ TEST_F(StoreTest, MonthlyRollupsGarbageFileReadsAsAbsent) {
   std::vector<ReadingStatsMonthRollup> out;
   EXPECT_FALSE(store.loadMonthRollups(out));
   EXPECT_TRUE(out.empty());
+}
+
+TEST_F(StoreTest, MonthlyRollupsV1FileMigratesToV2) {
+  const std::vector<ReadingStatsMonthRollup> in{rollup(2026, 10)};
+  const auto v1 = serializeMonthRollupsV1(in);
+  fake::add("/.crosspoint/reading_stats_monthly.bin",
+            std::string(reinterpret_cast<const char*>(v1.data()), v1.size()));
+  auto& store = ReadingStatsStore::getInstance();
+
+  std::vector<ReadingStatsMonthRollup> out;
+  ASSERT_TRUE(store.loadMonthRollups(out));
+  ASSERT_EQ(out.size(), 1u);
+  expectRollupEq(in[0], out[0]);
+
+  // The file on disk was upgraded in place: version field reads 2 and the
+  // image equals a fresh v2 serialization of the parsed data.
+  const auto& after = fake::files["/.crosspoint/reading_stats_monthly.bin"]->bytes;
+  ASSERT_GE(after.size(), 8u);
+  EXPECT_EQ(static_cast<uint8_t>(after[4]), 2u);
+  const auto expected = serializeMonthRollups(out);
+  EXPECT_EQ(after, expected);
 }
 
 // -------------------------------------------------- rollup construction ---
@@ -581,6 +674,23 @@ TEST(MonthRollupBuild, BuiltRollupSurvivesSerialization) {
   expectRollupEq(built, out[0]);
 }
 
+TEST(MonthRollupBuild, FinishedFlagNeedsCompleteProgress) {
+  auto a = rec("/a.epub", localEpoch(2026, 4, 3), 100);
+  a.endProgressBp = 10000;
+  auto b = rec("/b.epub", localEpoch(2026, 4, 4), 100);
+  b.endProgressBp = 9999;
+  // A 100% session in a DIFFERENT month must not leak into this one.
+  auto c = rec("/c.epub", localEpoch(2026, 3, 5), 100);
+  c.endProgressBp = 10000;
+
+  const auto r = buildMonthRollup({a, b, c}, 2026, 4, TZ);
+  ASSERT_EQ(r.books.size(), 2u);  // seconds tie -> path asc: a, b
+  EXPECT_EQ(r.books[0].path, "/a.epub");
+  EXPECT_TRUE(r.books[0].finished);
+  EXPECT_EQ(r.books[1].path, "/b.epub");
+  EXPECT_FALSE(r.books[1].finished);
+}
+
 // -------------------------------------------------------------- rollover ---
 
 std::pair<uint16_t, uint8_t> localYMof(const int64_t epoch) {
@@ -640,6 +750,24 @@ TEST_F(StoreTest, RolloverFoldsCompletedMonthsIntoTheRollupStore) {
   ASSERT_FALSE(s.topBooks.empty());
   EXPECT_EQ(s.topBooks[0].path, "/cur.epub");
   EXPECT_EQ(s.topBooks[0].seconds, 500u);
+}
+
+TEST_F(StoreTest, RolloverMarksBooksFinishedFromRawProgress) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/done.epub", epochMonthsBack(3), 300, 0, 10000));
+  ASSERT_TRUE(store.addSession("/wip.epub", epochMonthsBack(3) + DAY, 100, 0, 9999));
+
+  ReadingStatsSummary s;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));  // triggers the rollover
+
+  std::vector<ReadingStatsMonthRollup> rollups;
+  ASSERT_TRUE(store.loadMonthRollups(rollups));
+  ASSERT_EQ(rollups.size(), 1u);
+  ASSERT_EQ(rollups[0].books.size(), 2u);  // seconds desc: done 300, wip 100
+  EXPECT_EQ(rollups[0].books[0].path, "/done.epub");
+  EXPECT_TRUE(rollups[0].books[0].finished);
+  EXPECT_EQ(rollups[0].books[1].path, "/wip.epub");
+  EXPECT_FALSE(rollups[0].books[1].finished);
 }
 
 TEST_F(StoreTest, RolloverIsIdempotent) {
@@ -828,6 +956,20 @@ TEST(YearSummary, UnionsRollupsAndRawWithoutDoubleCounting) {
   EXPECT_EQ(y.topBooks[0].seconds, 700u);
   EXPECT_EQ(y.topBooks[1].path, "/b.epub");
   EXPECT_EQ(y.topBooks[2].path, "/c.epub");
+}
+
+TEST(YearSummary, FinishedBooksUnionRollupsAndRaw) {
+  // October rolled up with /b.epub finished; November raw finishes /c.epub.
+  // A raw 100% row in the rolled month must not count (rollup authoritative).
+  auto rolled = rollupWith(2026, 10, 1000, 7, 0x7, {{"/b.epub", 600}, {"/a.epub", 400}});
+  rolled.books[0].finished = true;  // /b.epub
+  auto c = rec("/c.epub", localEpoch(2026, 11, 5), 100);
+  c.endProgressBp = 10000;
+  auto dup = rec("/d.epub", localEpoch(2026, 10, 20), 100);
+  dup.endProgressBp = 10000;
+
+  const auto y = buildYearSummary(2026, {rolled}, {c, dup}, TZ);
+  EXPECT_EQ(y.finishedBooks, 2u);  // b from the rollup + c from raw
 }
 
 TEST(YearSummary, MaxStreakStitchesAcrossMonths) {

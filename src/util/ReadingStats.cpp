@@ -20,9 +20,14 @@ constexpr uint16_t MAX_PATH_BYTES = 512;
 // Monthly rollup store (RSM1, stats v2): one record per completed month.
 constexpr char MONTHLY_PATH[] = "/.crosspoint/reading_stats_monthly.bin";
 constexpr char MONTHLY_TMP_PATH[] = "/.crosspoint/reading_stats_monthly.tmp";
-constexpr uint32_t MONTHLY_FORMAT_VERSION = 1;
-constexpr size_t MONTHLY_RECORD_FIXED = 20;  // fields below, little-endian
-constexpr size_t MONTHLY_BOOK_FIXED = 6;     // u32 seconds + u16 pathLen
+constexpr uint32_t MONTHLY_FORMAT_VERSION = 2;    // v2: per-book finished flag
+constexpr uint32_t MONTHLY_FORMAT_VERSION_V1 = 1;
+constexpr size_t MONTHLY_RECORD_FIXED = 20;       // fields below, little-endian
+constexpr size_t MONTHLY_BOOK_FIXED = 7;          // u32 seconds + u8 flags + u16 pathLen
+constexpr size_t MONTHLY_BOOK_FIXED_V1 = 6;       // u32 seconds + u16 pathLen
+constexpr uint8_t BOOK_FLAG_FINISHED = 0x01;
+// A session counts as finishing its book when it ends at 100% (basis points).
+constexpr uint16_t PROGRESS_BP_COMPLETE = 10000;
 
 void putU16(uint8_t* p, const uint16_t v) {
   p[0] = static_cast<uint8_t>(v);
@@ -316,9 +321,11 @@ ReadingStatsSummary aggregateReadingStats(const std::vector<ReadingSessionRecord
 
   std::map<std::string, uint32_t> todayByBook;  // per-book seconds today (dashboard card)
 
+  std::set<std::string> finishedPaths;  // books with a window session at 100%
   for (const auto& rec : records) {
     ++summary.sessions;
     summary.totalSeconds += rec.durationSec;
+    if (rec.endProgressBp >= PROGRESS_BP_COMPLETE) finishedPaths.insert(rec.bookPath);
     auto& book = byBook[rec.bookPath];
     if (book.path.empty()) book.path = rec.bookPath;
     book.seconds += rec.durationSec;
@@ -367,6 +374,7 @@ ReadingStatsSummary aggregateReadingStats(const std::vector<ReadingSessionRecord
             [](const ReadingStatsBookToday& a, const ReadingStatsBookToday& b) { return a.seconds > b.seconds; });
 
   summary.distinctBooks = static_cast<uint32_t>(byBook.size());
+  summary.finishedBooks = static_cast<uint32_t>(finishedPaths.size());
   summary.topBooks.reserve(byBook.size() < 10 ? byBook.size() : 10);
   for (auto& [path, book] : byBook) summary.topBooks.push_back(std::move(book));
   auto& top = summary.topBooks;
@@ -404,6 +412,7 @@ std::vector<uint8_t> serializeMonthRollups(const std::vector<ReadingStatsMonthRo
     for (size_t i = 0; i < bookCount; ++i) {
       const auto& b = r.books[i];
       put32(b.seconds);
+      out.push_back(b.finished ? BOOK_FLAG_FINISHED : static_cast<uint8_t>(0));
       const uint16_t pathLen =
           static_cast<uint16_t>(b.path.size() > MAX_PATH_BYTES ? MAX_PATH_BYTES : b.path.size());
       put16(pathLen);
@@ -416,7 +425,9 @@ std::vector<uint8_t> serializeMonthRollups(const std::vector<ReadingStatsMonthRo
 bool parseMonthRollups(const uint8_t* data, const size_t size, std::vector<ReadingStatsMonthRollup>& out) {
   out.clear();
   if (data == nullptr || size < HEADER_BYTES) return false;
-  if (std::memcmp(data, "RSM1", 4) != 0 || getU32(data + 4) != MONTHLY_FORMAT_VERSION) return false;
+  const uint32_t version = std::memcmp(data, "RSM1", 4) == 0 ? getU32(data + 4) : 0;
+  if (version != MONTHLY_FORMAT_VERSION && version != MONTHLY_FORMAT_VERSION_V1) return false;
+  const size_t bookFixed = version == MONTHLY_FORMAT_VERSION_V1 ? MONTHLY_BOOK_FIXED_V1 : MONTHLY_BOOK_FIXED;
   size_t pos = HEADER_BYTES;
   std::vector<ReadingStatsMonthRollup> parsed;
   while (pos < size) {
@@ -432,11 +443,13 @@ bool parseMonthRollups(const uint8_t* data, const size_t size, std::vector<Readi
     pos += MONTHLY_RECORD_FIXED;
     if (r.month < 1 || r.month > 12) return false;
     for (uint16_t i = 0; i < bookCount; ++i) {
-      if (size - pos < MONTHLY_BOOK_FIXED) return false;
+      if (size - pos < bookFixed) return false;
       ReadingStatsMonthBook b;
       b.seconds = getU32(data + pos);
-      const uint16_t pathLen = getU16(data + pos + 4);
-      pos += MONTHLY_BOOK_FIXED;
+      // v1 has no flags byte: those books read as not-finished (unrecoverable).
+      if (version != MONTHLY_FORMAT_VERSION_V1) b.finished = (data[pos + 4] & BOOK_FLAG_FINISHED) != 0;
+      const uint16_t pathLen = getU16(data + pos + bookFixed - 2);
+      pos += bookFixed;
       if (pathLen == 0 || pathLen > MAX_PATH_BYTES || size - pos < pathLen) return false;
       b.path.assign(reinterpret_cast<const char*>(data + pos), pathLen);
       pos += pathLen;
@@ -478,6 +491,7 @@ ReadingStatsMonthRollup buildMonthRollup(const std::vector<ReadingSessionRecord>
   r.year = year;
   r.month = month;
   std::map<std::string, uint32_t> byBook;
+  std::set<std::string> finishedPaths;
   for (const auto& rec : records) {
     // gmtime of the tz-shifted epoch reads as the local wall clock (same
     // trick as the day index: no dependence on the process timezone).
@@ -490,11 +504,14 @@ ReadingStatsMonthRollup buildMonthRollup(const std::vector<ReadingSessionRecord>
     r.totalSeconds += rec.durationSec;
     ++r.sessionCount;
     byBook[rec.bookPath] += rec.durationSec;
+    if (rec.endProgressBp >= PROGRESS_BP_COMPLETE) finishedPaths.insert(rec.bookPath);
     r.dayMask |= 1u << (local.tm_mday - 1);
   }
   r.maxStreakDays = readingStatsMaxStreakFromMask(r.dayMask, readingStatsDaysInMonth(year, month));
   r.books.reserve(byBook.size());
-  for (const auto& [path, seconds] : byBook) r.books.push_back({path, seconds});
+  for (const auto& [path, seconds] : byBook) {
+    r.books.push_back({path, seconds, finishedPaths.count(path) > 0});
+  }
   std::sort(r.books.begin(), r.books.end(), [](const ReadingStatsMonthBook& a, const ReadingStatsMonthBook& b) {
     if (a.seconds != b.seconds) return a.seconds > b.seconds;
     return a.path < b.path;
@@ -544,13 +561,17 @@ ReadingStatsYearSummary buildYearSummary(const uint16_t year, const std::vector<
   y.year = year;
   std::map<std::string, uint32_t> byBook;
   std::map<uint8_t, uint32_t> masks;  // month (1..12) -> reading-day mask
+  std::set<std::string> finishedPaths;
 
   for (const auto& r : rollups) {
     if (r.year != year) continue;
     y.totalSeconds += r.totalSeconds;
     y.sessionCount += r.sessionCount;
     masks[r.month] |= r.dayMask;
-    for (const auto& b : r.books) byBook[b.path] += b.seconds;
+    for (const auto& b : r.books) {
+      byBook[b.path] += b.seconds;
+      if (b.finished) finishedPaths.insert(b.path);
+    }
   }
   for (const auto& rec : records) {
     const auto [ry, rm] = localYearMonth(rec.startEpoch, tzOffsetSec);
@@ -562,6 +583,7 @@ ReadingStatsYearSummary buildYearSummary(const uint16_t year, const std::vector<
     y.totalSeconds += rec.durationSec;
     ++y.sessionCount;
     byBook[rec.bookPath] += rec.durationSec;
+    if (rec.endProgressBp >= PROGRESS_BP_COMPLETE) finishedPaths.insert(rec.bookPath);
     const time_t shifted = rec.startEpoch + tzOffsetSec;
     struct tm local {};
     gmtime_r(&shifted, &local);
@@ -569,6 +591,7 @@ ReadingStatsYearSummary buildYearSummary(const uint16_t year, const std::vector<
   }
 
   y.distinctBooks = static_cast<uint16_t>(byBook.size() > 0xFFFF ? 0xFFFF : byBook.size());
+  y.finishedBooks = static_cast<uint16_t>(finishedPaths.size() > 0xFFFF ? 0xFFFF : finishedPaths.size());
   y.topBooks.reserve(byBook.size() < 10 ? byBook.size() : 10);
   for (const auto& [path, seconds] : byBook) y.topBooks.push_back({path, seconds});
   std::sort(y.topBooks.begin(), y.topBooks.end(), [](const ReadingStatsMonthBook& a, const ReadingStatsMonthBook& b) {
@@ -617,6 +640,13 @@ bool ReadingStatsStore::loadMonthRollups(std::vector<ReadingStatsMonthRollup>& o
     LOG_ERR("STATS", "unknown monthly rollup format, ignoring");
     out.clear();
     return false;
+  }
+  // One-time format upgrade: a v1 file (no per-book finished flags) is
+  // rewritten as v2 on first read so the store never lingers on the old
+  // version. Parsed data is unchanged (v1 books read as not-finished).
+  if (bytes.size() >= HEADER_BYTES && getU32(bytes.data() + 4) == MONTHLY_FORMAT_VERSION_V1) {
+    LOG_DBG("STATS", "migrating monthly rollups v1 -> v2");
+    storeMonthRollups(out);
   }
   return true;
 }

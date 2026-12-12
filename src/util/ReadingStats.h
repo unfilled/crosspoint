@@ -95,6 +95,7 @@ struct ReadingStatsSummary {
   uint32_t todaySeconds = 0;
   uint32_t weekSeconds = 0;  // last 7 local days, including today
   uint32_t distinctBooks = 0;
+  uint32_t finishedBooks = 0;  // distinct books with a window session ending at 100%
   std::vector<ReadingStatsDay> days;       // last 14 local days, oldest first, zero-filled
   std::vector<ReadingStatsBook> topBooks;  // up to 10, seconds descending
   // Dashboard extensions (this fork), computed from the same raw records:
@@ -116,7 +117,10 @@ ReadingStatsSummary aggregateReadingStats(const std::vector<ReadingSessionRecord
 //           u16 year, u8 month, u8 reserved(0),
 //           u32 totalSeconds, u32 sessionCount, u32 dayMask,
 //           u16 maxStreakDays, u16 bookCount,
-//           then bookCount x { u32 seconds, u16 pathLen, char path[pathLen] }
+//           then bookCount x { u32 seconds, u8 flags, u16 pathLen, char path[pathLen] }
+// flags bit 0 = the book reached 100% that month ("finished"). Version 1 had
+// no flags byte (6-byte book entry); the parser accepts both and reads v1
+// books as not-finished — their finish state is unrecoverable.
 // dayMask bit i marks reading on the (i+1)-th of the month, so cross-month
 // streaks and the month's max streak stay exact after raw rows are dropped.
 // The full per-book map (not just a top-10) makes yearly distinct-book and
@@ -124,6 +128,7 @@ ReadingStatsSummary aggregateReadingStats(const std::vector<ReadingSessionRecord
 struct ReadingStatsMonthBook {
   std::string path;
   uint32_t seconds = 0;
+  bool finished = false;  // a session this month ended at 100% progress
 };
 
 struct ReadingStatsMonthRollup {
@@ -137,10 +142,12 @@ struct ReadingStatsMonthRollup {
 };
 
 // Pure serialization (host-testable): rollups <-> byte image of the whole
-// RSM1 file, little-endian. parseMonthRollups is strict: any malformation
-// (bad magic, unknown version, truncated record, bad path length) fails the
-// whole parse and `out` stays empty — the caller then treats the rollup file
-// as absent (raw sessions are authoritative and rebuild it).
+// RSM1 file, little-endian. serializeMonthRollups always writes the current
+// version; parseMonthRollups also accepts older known versions (v1 books get
+// finished=false) but stays strict otherwise: any malformation (bad magic,
+// unknown version, truncated record, bad path length) fails the whole parse
+// and `out` stays empty — the caller then treats the rollup file as absent
+// (raw sessions are authoritative and rebuild it).
 std::vector<uint8_t> serializeMonthRollups(const std::vector<ReadingStatsMonthRollup>& rollups);
 bool parseMonthRollups(const uint8_t* data, size_t size, std::vector<ReadingStatsMonthRollup>& out);
 
@@ -168,6 +175,7 @@ struct ReadingStatsYearSummary {
   uint32_t totalSeconds = 0;
   uint32_t sessionCount = 0;
   uint16_t distinctBooks = 0;
+  uint16_t finishedBooks = 0;                     // distinct books that hit 100% within the year
   uint16_t maxStreakDays = 0;                     // longest run of reading days, stitched across months
   std::vector<ReadingStatsMonthBook> topBooks;    // up to 10, seconds descending
 };
