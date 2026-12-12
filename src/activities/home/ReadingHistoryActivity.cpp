@@ -1,5 +1,6 @@
 #include "ReadingHistoryActivity.h"
 
+#include <FreeInkUIIcon.h>
 #include <GfxRenderer.h>
 #include <I18n.h>
 #include <TrustedTime.h>
@@ -12,8 +13,11 @@
 #include <memory>
 #include <set>
 
+#include "ReadingBookListActivity.h"
 #include "StatsBookTitles.h"
 #include "components/UITheme.h"
+#include "components/icons/customListIcons.h"
+#include "components/icons/listIcons.h"
 #include "util/ReadingStats.h"
 
 namespace fui = freeink::ui;
@@ -169,6 +173,7 @@ void ReadingHistoryActivity::buildDetail(const int64_t now, const int32_t tz) {
     finishedBooks = ys.finishedBooks;
     maxStreak = ys.maxStreakDays;
     topBooks = ys.topBooks;
+    detailBooks = ys.books;
     if (prevYs.totalSeconds > 0) {
       value[0] = '\0';
       appendGrowth(ys.totalSeconds, prevYs.totalSeconds, value, sizeof(value));
@@ -200,6 +205,7 @@ void ReadingHistoryActivity::buildDetail(const int64_t now, const int32_t tz) {
       if (b.finished) ++finishedBooks;
     }
     maxStreak = r.maxStreakDays;
+    detailBooks = r.books;
     topBooks = r.books;
     if (topBooks.size() > 10) topBooks.resize(10);
 
@@ -241,8 +247,10 @@ void ReadingHistoryActivity::buildDetail(const int64_t now, const int32_t tz) {
   rows.push_back({tr(STR_STATS_SESSIONS), value, {}, {}});
   snprintf(value, sizeof(value), "%u", static_cast<unsigned>(distinctBooks));
   rows.push_back({tr(STR_STATS_BOOKS_READ), value, {}, {}});
+  if (!detailBooks.empty()) rows.back().action = ROW_ALL_BOOKS;
   snprintf(value, sizeof(value), "%u", static_cast<unsigned>(finishedBooks));
   rows.push_back({std::string("  ") + tr(STR_STATS_FINISHED), value, {}, {}});
+  if (finishedBooks > 0) rows.back().action = ROW_FINISHED_BOOKS;
   snprintf(value, sizeof(value), "%u", static_cast<unsigned>(maxStreak));
   rows.push_back({tr(STR_STATS_MAX_STREAK), value, {}, {}});
   for (auto& growthRow : growthRows) rows.push_back(std::move(growthRow));
@@ -256,6 +264,9 @@ void ReadingHistoryActivity::buildDetail(const int64_t now, const int32_t tz) {
     for (size_t i = 0; i < topBooks.size(); ++i) {
       formatDurationFull(topBooks[i].seconds, value, sizeof(value));
       rows.push_back({titles[i], value, {}, first ? tr(STR_STATS_TOP_BOOKS) : ""});
+      // Finished books are marked by the checkbox icon, not by text (per-item
+      // text styling does not exist in the list toolkit).
+      rows.back().checkIcon = topBooks[i].finished ? 2 : 1;
       first = false;
     }
   }
@@ -263,13 +274,44 @@ void ReadingHistoryActivity::buildDetail(const int64_t now, const int32_t tz) {
 
 const char* ReadingHistoryActivity::headerTitle() const { return title.c_str(); }
 
+void ReadingHistoryActivity::openBookList(const char* listTitle, const bool onlyFinished) {
+  std::vector<std::string> paths;
+  for (const auto& book : detailBooks) {
+    if (!onlyFinished || book.finished) paths.push_back(book.path);
+  }
+  const std::vector<std::string> titles = resolveStatsBookTitles(paths);
+  std::vector<ReadingBookListActivity::Entry> entries;
+  entries.reserve(paths.size());
+  size_t titleIndex = 0;
+  for (const auto& book : detailBooks) {
+    if (onlyFinished && !book.finished) continue;
+    entries.push_back({titles[titleIndex++], book.seconds, book.finished, book.path});
+  }
+  app.clearTapFlash();  // leaving this screen: no lingering flash on the next one
+  startActivityForResult(
+      std::make_unique<ReadingBookListActivity>(renderer, mappedInput, listTitle, std::move(entries)),
+      [](const ActivityResult&) {});
+}
+
 void ReadingHistoryActivity::activateIndex(const int index) {
   if (index < 0 || index >= static_cast<int>(rows.size())) return;
   const Row& row = rows[index];
-  if (!row.navigable) return;
-  app.clearTapFlash();  // leaving this screen: no lingering flash on the next one
-  startActivityForResult(std::make_unique<ReadingHistoryActivity>(renderer, mappedInput, row.rowYear, row.rowMonth),
-                         [](const ActivityResult&) {});
+  if (row.navigable) {
+    app.clearTapFlash();  // leaving this screen: no lingering flash on the next one
+    startActivityForResult(std::make_unique<ReadingHistoryActivity>(renderer, mappedInput, row.rowYear, row.rowMonth),
+                           [](const ActivityResult&) {});
+    return;
+  }
+  switch (row.action) {
+    case ROW_ALL_BOOKS:
+      openBookList(tr(STR_STATS_BOOKS_READ), false);
+      break;
+    case ROW_FINISHED_BOOKS:
+      openBookList(tr(STR_STATS_FINISHED), true);
+      break;
+    case ROW_NONE:
+      break;
+  }
 }
 
 void ReadingHistoryActivity::provideRow(void* ctx, const uint16_t index, fui::ListItem& item) {
@@ -281,6 +323,9 @@ void ReadingHistoryActivity::provideRow(void* ctx, const uint16_t index, fui::Li
   if (!row.value.empty()) item.value = row.value.c_str();
   if (!row.subtitle.empty()) item.subtitle = row.subtitle.c_str();
   if (!row.heading.empty()) item.sectionHeading = row.heading.c_str();
+  if (row.checkIcon != 0) {
+    item.icon = fui::bitmapFromIcon(row.checkIcon == 2 ? icon_checkbox_on_32 : icon_checkbox_off_32);
+  }
 }
 
 void ReadingHistoryActivity::buildScreen(UiScreen& screen) {
@@ -298,9 +343,9 @@ void ReadingHistoryActivity::buildScreen(UiScreen& screen) {
   props.rowProvider = &ReadingHistoryActivity::provideRow;
   props.rowProviderCtx = this;
   props.count = static_cast<uint16_t>(rows.size());
-  // Only overview rows navigate (to year/month details); detail rows are
-  // informational, so give them no action at all — no tap flash leading nowhere.
-  props.action = (year == 0) ? ACTION_ROW : fui::NO_ACTION;
+  // Overview rows navigate into year/month details; detail screens route the
+  // books/finished counter rows to the book list screen.
+  props.action = ACTION_ROW;
   props.valueInset = 8;
   fui::TextStyle label = screen.theme().smallText;
   label.maxLines = 2;  // book names can wrap; shared list layout sizes the row

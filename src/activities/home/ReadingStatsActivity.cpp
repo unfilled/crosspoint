@@ -1,5 +1,6 @@
 #include "ReadingStatsActivity.h"
 
+#include <FreeInkUIIcon.h>
 #include <GfxRenderer.h>
 #include <I18n.h>
 #include <TrustedTime.h>
@@ -8,9 +9,12 @@
 #include <ctime>
 #include <memory>
 
+#include "ReadingBookListActivity.h"
 #include "ReadingHistoryActivity.h"
 #include "StatsBookTitles.h"
 #include "components/UITheme.h"
+#include "components/icons/customListIcons.h"
+#include "components/icons/listIcons.h"
 #include "util/ReadingStats.h"
 
 namespace fui = freeink::ui;
@@ -56,9 +60,10 @@ void ReadingStatsActivity::onEnter() {
     requestUpdate();  // buildScreen shows the empty-state text
     return;
   }
+  allBooks = summary.books;  // kept for the book-list screens opened from the counters
 
   // Row 0: entry point to the month/year history screens.
-  rows.push_back({tr(STR_STATS_HISTORY_LINK), ">", {}});
+  rows.push_back({tr(STR_STATS_HISTORY_LINK), ">", {}, ROW_HISTORY});
 
   char value[24];
   const auto addSummaryRow = [this, &value](const char* label) {
@@ -66,9 +71,10 @@ void ReadingStatsActivity::onEnter() {
   };
 
   snprintf(value, sizeof(value), "%u", summary.distinctBooks);
-  addSummaryRow(tr(STR_STATS_BOOKS_READ));
+  rows.push_back({tr(STR_STATS_BOOKS_READ), value, {}, summary.books.empty() ? ROW_NONE : ROW_ALL_BOOKS});
   snprintf(value, sizeof(value), "%u", summary.finishedBooks);
-  rows.push_back({std::string("  ") + tr(STR_STATS_FINISHED), value, {}});
+  rows.push_back({std::string("  ") + tr(STR_STATS_FINISHED), value, {},
+                  summary.finishedBooks == 0 ? ROW_NONE : ROW_FINISHED_BOOKS});
   snprintf(value, sizeof(value), "%u", summary.sessions);
   addSummaryRow(tr(STR_STATS_SESSIONS));
   formatDuration(summary.totalSeconds, value, sizeof(value));
@@ -105,16 +111,51 @@ void ReadingStatsActivity::onEnter() {
   for (size_t i = 0; i < summary.topBooks.size(); i++) {
     formatDuration(summary.topBooks[i].seconds, value, sizeof(value));
     rows.push_back({titles[i], value, firstBook ? tr(STR_STATS_TOP_BOOKS) : ""});
+    // Finished books are marked by the checkbox icon, not by text (per-item
+    // text styling does not exist in the list toolkit).
+    rows.back().checkIcon = summary.topBooks[i].finished ? 2 : 1;
     firstBook = false;
   }
 
   requestUpdate();
 }
 
+void ReadingStatsActivity::openBookList(const char* listTitle, const bool onlyFinished) {
+  std::vector<std::string> paths;
+  for (const auto& book : allBooks) {
+    if (!onlyFinished || book.finished) paths.push_back(book.path);
+  }
+  const std::vector<std::string> titles = resolveStatsBookTitles(paths);
+  std::vector<ReadingBookListActivity::Entry> entries;
+  entries.reserve(paths.size());
+  size_t titleIndex = 0;
+  for (const auto& book : allBooks) {
+    if (onlyFinished && !book.finished) continue;
+    entries.push_back({titles[titleIndex++], book.seconds, book.finished, book.path});
+  }
+  app.clearTapFlash();  // leaving this screen: no lingering flash on the next one
+  startActivityForResult(
+      std::make_unique<ReadingBookListActivity>(renderer, mappedInput, listTitle, std::move(entries)),
+      [](const ActivityResult&) {});
+}
+
 void ReadingStatsActivity::activateIndex(const int index) {
-  if (index != 0) return;  // informational rows
-  app.clearTapFlash();     // leaving this screen: no lingering flash on the next one
-  startActivityForResult(std::make_unique<ReadingHistoryActivity>(renderer, mappedInput), [](const ActivityResult&) {});
+  if (index < 0 || index >= static_cast<int>(rows.size())) return;
+  switch (rows[index].action) {
+    case ROW_HISTORY:
+      app.clearTapFlash();  // leaving this screen: no lingering flash on the next one
+      startActivityForResult(std::make_unique<ReadingHistoryActivity>(renderer, mappedInput),
+                             [](const ActivityResult&) {});
+      break;
+    case ROW_ALL_BOOKS:
+      openBookList(tr(STR_STATS_BOOKS_READ), false);
+      break;
+    case ROW_FINISHED_BOOKS:
+      openBookList(tr(STR_STATS_FINISHED), true);
+      break;
+    case ROW_NONE:
+      break;
+  }
 }
 
 void ReadingStatsActivity::provideRow(void* ctx, const uint16_t index, fui::ListItem& item) {
@@ -125,6 +166,9 @@ void ReadingStatsActivity::provideRow(void* ctx, const uint16_t index, fui::List
   item.label = row.label.c_str();
   if (!row.value.empty()) item.value = row.value.c_str();
   if (!row.heading.empty()) item.sectionHeading = row.heading.c_str();
+  if (row.checkIcon != 0) {
+    item.icon = fui::bitmapFromIcon(row.checkIcon == 2 ? icon_checkbox_on_32 : icon_checkbox_off_32);
+  }
 }
 
 void ReadingStatsActivity::buildScreen(UiScreen& screen) {
