@@ -111,18 +111,18 @@ TEST(ReaderSession, ClampsProgressRangeAndMonotonicEnd) {
   EXPECT_EQ(session.endProgressBp(), 10000);
 }
 
-TEST(ReaderSession, RequiresTenSecondsAndTrustedStart) {
+TEST(ReaderSession, RequiresFiveSecondsAndTrustedStart) {
   ReaderSession session;
   anchor(session, 1000, 0, 1000);
   turnAndRender(session, true, true, 11000, 10, 1100);
   EXPECT_EQ(session.durationSeconds(), 0u);
 
-  turnAndRender(session, true, true, 20000, 19, 1200);
-  EXPECT_EQ(session.durationSeconds(), 9u);
+  turnAndRender(session, true, true, 14000, 13, 1200);
+  EXPECT_EQ(session.durationSeconds(), 3u);
   EXPECT_FALSE(session.isEmitWorthy());
 
-  turnAndRender(session, true, true, 22000, 21, 1300);
-  EXPECT_EQ(session.durationSeconds(), 11u);
+  turnAndRender(session, true, true, 17000, 16, 1300);
+  EXPECT_EQ(session.durationSeconds(), 6u);
   EXPECT_TRUE(session.isEmitWorthy());
   EXPECT_GT(session.endTime(), session.startTime());
 }

@@ -130,11 +130,22 @@ void ReaderActivity::flushReaderSession() {
   // Credit the still-open page first: it has no following turn, so without
   // this its dwell would be dropped on every exit/sleep flush.
   readerSession.finalize(millis());
+  // The end-of-book screen renders at 100% but is not a content page turn, so
+  // the session never credits it — MARK_AS_READ reaches it with no turn at
+  // all. Treat "at end" as complete for stats and plugins alike (10000 bp).
+  const bool atEndOfBook = isAtEndOfBook();
+  const uint16_t endProgressBp = atEndOfBook ? 10000 : readerSession.endProgressBp();
+  // The end screen is a seconds-long stop, and MARK_AS_READ also has the
+  // reader menu split the reading bout into an earlier flush — so the flush
+  // carrying the completion never reaches the 5 s emit-worthy floor and the
+  // 100% would be lost. Completion itself is the payload: accept any credited
+  // dwell here. duration > 0 also skips re-flushes of an already-flushed stop.
+  const bool completionFlush = atEndOfBook && readerSession.durationSeconds() > 0;
   // Reading statistics get every emit-worthy session, with or without plugin
   // subscribers; the store decides durability, plugins only get events.
-  if (readerSession.isEmitWorthy()) {
+  if (readerSession.isEmitWorthy() || completionFlush) {
     READING_STATS_STORE.addSession(bookPath, readerSession.startTime(), readerSession.durationSeconds(),
-                                   readerSession.startProgressBp(), readerSession.endProgressBp());
+                                   readerSession.startProgressBp(), endProgressBp);
   }
   if (!readerSession.isEmitWorthy() || !pluginevents::anySubscriber(pluginevents::Event::ReaderSession)) {
     readerSession.reset();
@@ -156,7 +167,7 @@ void ReaderActivity::flushReaderSession() {
     snprintf(endTime, sizeof(endTime), "%lld", static_cast<long long>(readerSession.endTime()));
     snprintf(duration, sizeof(duration), "%lu", static_cast<unsigned long>(readerSession.durationSeconds()));
     snprintf(startProgress, sizeof(startProgress), "%u", readerSession.startProgressBp());
-    snprintf(endProgress, sizeof(endProgress), "%u", readerSession.endProgressBp());
+    snprintf(endProgress, sizeof(endProgress), "%u", endProgressBp);
     const pluginevents::Var vars[] = {{"book", bookPath.c_str()},       {"document", document.c_str()},
                                       {"start_time", startTime},        {"end_time", endTime},
                                       {"duration_seconds", duration},   {"start_progress_bp", startProgress},

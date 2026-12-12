@@ -12,7 +12,7 @@ class ReaderSession {
   void finalize(uint32_t monotonicMs);
   void reset();
 
-  bool isEmitWorthy() const { return startEpoch > 0 && duration >= 10 && endTime() > startEpoch; }
+  bool isEmitWorthy() const { return startEpoch > 0 && duration >= 5 && endTime() > startEpoch; }
   int64_t startTime() const { return startEpoch; }
   int64_t endTime() const { return startEpoch > 0 ? startEpoch + duration : 0; }
   uint32_t durationSeconds() const { return duration; }
