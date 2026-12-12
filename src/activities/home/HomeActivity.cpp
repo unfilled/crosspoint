@@ -328,6 +328,25 @@ void HomeActivity::refreshDashboardStats() {
           static_cast<int>(homeStatsDay));
   homeStats = READING_STATS_STORE.loadSummary(now, tz, homeStats) ? homeStats : ReadingStatsSummary{};
   coverGridUi->setStatsSummary(&homeStats);
+  // Hero card meta line: the current book's reading time in the raw stats
+  // window ("H:MM"). No extra I/O — the summary is already in memory for the
+  // dashboard cards; a missing book just hides the line.
+  {
+    std::string timeText;
+    if (hasContinueReading && !recentBooks.empty()) {
+      const std::string& currentPath = recentBooks.front().path;
+      for (const auto& book : homeStats.books) {
+        if (book.path == currentPath) {
+          char buf[16];
+          snprintf(buf, sizeof(buf), "%u:%02u", static_cast<unsigned>(book.seconds / 3600),
+                   static_cast<unsigned>((book.seconds % 3600) / 60));
+          timeText = buf;
+          break;
+        }
+      }
+    }
+    coverGridUi->setCurrentBookTime(timeText.c_str());
+  }
   // The right card's heading names the day the minutes belong to (the same
   // local day the calendar marker and the aggregation use).
   struct tm local {};

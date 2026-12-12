@@ -222,7 +222,9 @@ void CoverGridHomeUi::drawCurrent(UiScreen& screen, fui::Rect rect, const int co
   const auto& book = books->front();
   card.title = book.title.c_str();
   card.author = book.author.empty() ? nullptr : book.author.c_str();
-  card.meta = nullptr;
+  // Meta line (between author and the progress row): the book's reading time
+  // within the stats window; unset when there are no stats for it.
+  card.meta = currentBookTimeText[0] != '\0' ? currentBookTimeText : nullptr;
   card.progressLabel = progress >= 0 ? progressText : nullptr;
   card.centerTextOnCover = true;
   card.progress = std::max(0, progress);
@@ -244,6 +246,7 @@ void CoverGridHomeUi::drawCurrent(UiScreen& screen, fui::Rect rect, const int co
   card.titleText = theme.bodyText;
   card.titleText.maxLines = renderer.getScreenWidth() > renderer.getScreenHeight() ? 1 : 2;
   card.authorText = theme.smallText;
+  card.metaText = theme.smallText;
   card.progressText = theme.smallText;
   card.progressHeight = 6;
   card.padding = fui::Insets{6, 6, 6, 6};
@@ -291,6 +294,10 @@ fui::Rect CoverGridHomeUi::layoutGrid(fui::Rect rect) {
 
 void CoverGridHomeUi::setTodayLabel(const char* text) {
   snprintf(todayLabelText, sizeof(todayLabelText), "%s", text ? text : "");
+}
+
+void CoverGridHomeUi::setCurrentBookTime(const char* text) {
+  snprintf(currentBookTimeText, sizeof(currentBookTimeText), "%s", text ? text : "");
 }
 
 void CoverGridHomeUi::drawDashboardCards(UiScreen& screen, freeink::ui::Rect rect) {
