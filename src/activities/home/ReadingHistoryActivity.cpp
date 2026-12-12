@@ -154,6 +154,7 @@ void ReadingHistoryActivity::buildDetail(const int64_t now, const int32_t tz) {
   uint32_t totalSeconds = 0;
   uint32_t sessionCount = 0;
   uint32_t distinctBooks = 0;
+  uint32_t finishedBooks = 0;
   uint16_t maxStreak = 0;
 
   if (month == 0) {
@@ -165,6 +166,7 @@ void ReadingHistoryActivity::buildDetail(const int64_t now, const int32_t tz) {
     totalSeconds = ys.totalSeconds;
     sessionCount = ys.sessionCount;
     distinctBooks = ys.distinctBooks;
+    finishedBooks = ys.finishedBooks;
     maxStreak = ys.maxStreakDays;
     topBooks = ys.topBooks;
     if (prevYs.totalSeconds > 0) {
@@ -194,6 +196,9 @@ void ReadingHistoryActivity::buildDetail(const int64_t now, const int32_t tz) {
     totalSeconds = r.totalSeconds;
     sessionCount = r.sessionCount;
     distinctBooks = static_cast<uint32_t>(r.books.size());
+    for (const auto& b : r.books) {
+      if (b.finished) ++finishedBooks;
+    }
     maxStreak = r.maxStreakDays;
     topBooks = r.books;
     if (topBooks.size() > 10) topBooks.resize(10);
@@ -236,6 +241,8 @@ void ReadingHistoryActivity::buildDetail(const int64_t now, const int32_t tz) {
   rows.push_back({tr(STR_STATS_SESSIONS), value, {}, {}});
   snprintf(value, sizeof(value), "%u", static_cast<unsigned>(distinctBooks));
   rows.push_back({tr(STR_STATS_BOOKS_READ), value, {}, {}});
+  snprintf(value, sizeof(value), "%u", static_cast<unsigned>(finishedBooks));
+  rows.push_back({std::string("  ") + tr(STR_STATS_FINISHED), value, {}, {}});
   snprintf(value, sizeof(value), "%u", static_cast<unsigned>(maxStreak));
   rows.push_back({tr(STR_STATS_MAX_STREAK), value, {}, {}});
   for (auto& growthRow : growthRows) rows.push_back(std::move(growthRow));

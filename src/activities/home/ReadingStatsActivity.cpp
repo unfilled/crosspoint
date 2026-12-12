@@ -67,6 +67,8 @@ void ReadingStatsActivity::onEnter() {
 
   snprintf(value, sizeof(value), "%u", summary.distinctBooks);
   addSummaryRow(tr(STR_STATS_BOOKS_READ));
+  snprintf(value, sizeof(value), "%u", summary.finishedBooks);
+  rows.push_back({std::string("  ") + tr(STR_STATS_FINISHED), value, {}});
   snprintf(value, sizeof(value), "%u", summary.sessions);
   addSummaryRow(tr(STR_STATS_SESSIONS));
   formatDuration(summary.totalSeconds, value, sizeof(value));
