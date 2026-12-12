@@ -75,6 +75,7 @@ struct ReadingStatsBook {
   std::string path;
   uint32_t seconds = 0;
   uint32_t sessions = 0;
+  bool finished = false;  // a window session of this book ended at 100% progress
 };
 
 // One row of the month calendar grid (sleep-screen dashboard): local day
@@ -98,6 +99,7 @@ struct ReadingStatsSummary {
   uint32_t finishedBooks = 0;  // distinct books with a window session ending at 100%
   std::vector<ReadingStatsDay> days;       // last 14 local days, oldest first, zero-filled
   std::vector<ReadingStatsBook> topBooks;  // up to 10, seconds descending
+  std::vector<ReadingStatsBook> books;     // every book in the window, seconds descending
   // Dashboard extensions (this fork), computed from the same raw records:
   uint16_t streakDays = 0;  // consecutive days with reading, ending today or yesterday
   std::vector<ReadingStatsMonthDay> monthDays;  // local days of the month containing `now`, 1st..month end
@@ -178,6 +180,7 @@ struct ReadingStatsYearSummary {
   uint16_t finishedBooks = 0;                     // distinct books that hit 100% within the year
   uint16_t maxStreakDays = 0;                     // longest run of reading days, stitched across months
   std::vector<ReadingStatsMonthBook> topBooks;    // up to 10, seconds descending
+  std::vector<ReadingStatsMonthBook> books;       // every book read in the year, seconds descending
 };
 
 // Builds the year's aggregate from its rollup months plus the raw records of

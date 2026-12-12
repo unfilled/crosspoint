@@ -325,8 +325,11 @@ ReadingStatsSummary aggregateReadingStats(const std::vector<ReadingSessionRecord
   for (const auto& rec : records) {
     ++summary.sessions;
     summary.totalSeconds += rec.durationSec;
-    if (rec.endProgressBp >= PROGRESS_BP_COMPLETE) finishedPaths.insert(rec.bookPath);
     auto& book = byBook[rec.bookPath];
+    if (rec.endProgressBp >= PROGRESS_BP_COMPLETE) {
+      finishedPaths.insert(rec.bookPath);
+      book.finished = true;
+    }
     if (book.path.empty()) book.path = rec.bookPath;
     book.seconds += rec.durationSec;
     ++book.sessions;
@@ -375,14 +378,14 @@ ReadingStatsSummary aggregateReadingStats(const std::vector<ReadingSessionRecord
 
   summary.distinctBooks = static_cast<uint32_t>(byBook.size());
   summary.finishedBooks = static_cast<uint32_t>(finishedPaths.size());
-  summary.topBooks.reserve(byBook.size() < 10 ? byBook.size() : 10);
-  for (auto& [path, book] : byBook) summary.topBooks.push_back(std::move(book));
-  auto& top = summary.topBooks;
-  std::sort(top.begin(), top.end(), [](const ReadingStatsBook& a, const ReadingStatsBook& b) {
+  summary.books.reserve(byBook.size());
+  for (auto& [path, book] : byBook) summary.books.push_back(std::move(book));
+  std::sort(summary.books.begin(), summary.books.end(), [](const ReadingStatsBook& a, const ReadingStatsBook& b) {
     if (a.seconds != b.seconds) return a.seconds > b.seconds;
     return a.path < b.path;
   });
-  if (top.size() > 10) top.resize(10);
+  const size_t topCount = summary.books.size() < 10 ? summary.books.size() : 10;
+  summary.topBooks.assign(summary.books.begin(), summary.books.begin() + static_cast<std::ptrdiff_t>(topCount));
   return summary;
 }
 
@@ -592,13 +595,14 @@ ReadingStatsYearSummary buildYearSummary(const uint16_t year, const std::vector<
 
   y.distinctBooks = static_cast<uint16_t>(byBook.size() > 0xFFFF ? 0xFFFF : byBook.size());
   y.finishedBooks = static_cast<uint16_t>(finishedPaths.size() > 0xFFFF ? 0xFFFF : finishedPaths.size());
-  y.topBooks.reserve(byBook.size() < 10 ? byBook.size() : 10);
-  for (const auto& [path, seconds] : byBook) y.topBooks.push_back({path, seconds});
-  std::sort(y.topBooks.begin(), y.topBooks.end(), [](const ReadingStatsMonthBook& a, const ReadingStatsMonthBook& b) {
+  y.books.reserve(byBook.size());
+  for (const auto& [path, seconds] : byBook) y.books.push_back({path, seconds, finishedPaths.count(path) > 0});
+  std::sort(y.books.begin(), y.books.end(), [](const ReadingStatsMonthBook& a, const ReadingStatsMonthBook& b) {
     if (a.seconds != b.seconds) return a.seconds > b.seconds;
     return a.path < b.path;
   });
-  if (y.topBooks.size() > 10) y.topBooks.resize(10);
+  const size_t topCount = y.books.size() < 10 ? y.books.size() : 10;
+  y.topBooks.assign(y.books.begin(), y.books.begin() + static_cast<std::ptrdiff_t>(topCount));
 
   // Longest run of reading days within the year, stitched across month
   // boundaries (a month without data breaks the run).

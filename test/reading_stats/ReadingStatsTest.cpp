@@ -223,6 +223,28 @@ TEST(ReadingStatsAggregate, FinishedBooksCountsDistinctComplete) {
   EXPECT_EQ(s.finishedBooks, 2u);
 }
 
+TEST(ReadingStatsAggregate, BooksListAllBooksSortedWithFinishedFlags) {
+  auto a = rec("/a.epub", NOW - 120, 60);
+  a.endProgressBp = 10000;
+  auto b1 = rec("/b.epub", NOW - 60, 30);
+  auto b2 = rec("/b.epub", NOW - 30, 90);  // b totals 120: above a
+  auto c = rec("/c.epub", NOW - 60, 10);
+  c.endProgressBp = 9999;  // not finished
+
+  const auto s = aggregateReadingStats({a, b1, b2, c}, NOW, TZ);
+  ASSERT_EQ(s.books.size(), 3u);
+  EXPECT_EQ(s.books[0].path, "/b.epub");
+  EXPECT_EQ(s.books[0].seconds, 120u);
+  EXPECT_FALSE(s.books[0].finished);
+  EXPECT_EQ(s.books[1].path, "/a.epub");
+  EXPECT_TRUE(s.books[1].finished);
+  EXPECT_EQ(s.books[2].path, "/c.epub");
+  EXPECT_FALSE(s.books[2].finished);
+  // topBooks is the capped prefix of the same ordering.
+  ASSERT_EQ(s.topBooks.size(), 3u);
+  EXPECT_EQ(s.topBooks[0].path, s.books[0].path);
+}
+
 TEST_F(StoreTest, AddSessionsRoundTripsThroughTheFile) {
   auto& store = ReadingStatsStore::getInstance();
   ASSERT_TRUE(store.addSession("/a.epub", NOW - 60, 120, 0, 100));
@@ -970,6 +992,26 @@ TEST(YearSummary, FinishedBooksUnionRollupsAndRaw) {
 
   const auto y = buildYearSummary(2026, {rolled}, {c, dup}, TZ);
   EXPECT_EQ(y.finishedBooks, 2u);  // b from the rollup + c from raw
+}
+
+TEST(YearSummary, BooksListAllBooksSortedWithFinishedFlags) {
+  // October rolled with finished /b; November raw finishes /c. The full book
+  // list keeps the union, seconds descending, flags per book.
+  auto rolled = rollupWith(2026, 10, 1000, 7, 0x7, {{"/b.epub", 600}, {"/a.epub", 400}});
+  rolled.books[0].finished = true;  // /b.epub
+  auto a = rec("/a.epub", localEpoch(2026, 11, 5), 300);
+  auto c = rec("/c.epub", localEpoch(2026, 11, 6), 100);
+  c.endProgressBp = 10000;
+
+  const auto y = buildYearSummary(2026, {rolled}, {a, c}, TZ);
+  ASSERT_EQ(y.books.size(), 3u);
+  EXPECT_EQ(y.books[0].path, "/a.epub");  // 400 + 300
+  EXPECT_EQ(y.books[0].seconds, 700u);
+  EXPECT_FALSE(y.books[0].finished);
+  EXPECT_EQ(y.books[1].path, "/b.epub");
+  EXPECT_TRUE(y.books[1].finished);
+  EXPECT_EQ(y.books[2].path, "/c.epub");
+  EXPECT_TRUE(y.books[2].finished);
 }
 
 TEST(YearSummary, MaxStreakStitchesAcrossMonths) {
