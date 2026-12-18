@@ -26,6 +26,36 @@ ReadingSessionRecord rec(const char* path, const int64_t startEpoch, const uint3
   return r;
 }
 
+std::vector<uint8_t> serializeRawV1(const std::vector<ReadingSessionRecord>& records) {
+  std::vector<uint8_t> out{'R', 'S', 'B', '1', 1, 0, 0, 0};
+  auto put16 = [](uint8_t* p, const uint16_t v) {
+    p[0] = static_cast<uint8_t>(v);
+    p[1] = static_cast<uint8_t>(v >> 8);
+  };
+  auto put32 = [](uint8_t* p, const uint32_t v) {
+    for (int i = 0; i < 4; ++i) p[i] = static_cast<uint8_t>(v >> (8 * i));
+  };
+  auto put64 = [](uint8_t* p, const uint64_t v) {
+    for (int i = 0; i < 8; ++i) p[i] = static_cast<uint8_t>(v >> (8 * i));
+  };
+  for (const auto& r : records) {
+    uint8_t fixed[20] = {};
+    put64(fixed, static_cast<uint64_t>(r.startEpoch));
+    put32(fixed + 8, r.durationSec);
+    put16(fixed + 12, r.startProgressBp);
+    put16(fixed + 14, r.endProgressBp);
+    put16(fixed + 16, static_cast<uint16_t>(r.bookPath.size()));
+    out.insert(out.end(), fixed, fixed + sizeof(fixed));
+    out.insert(out.end(), r.bookPath.begin(), r.bookPath.end());
+  }
+  return out;
+}
+
+void setRawBytes(const std::vector<uint8_t>& bytes) {
+  fake::add("/.crosspoint/reading_stats.bin",
+            std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+}
+
 class StoreTest : public ::testing::Test {
  protected:
   void SetUp() override { fake::reset(); }
@@ -291,7 +321,17 @@ TEST_F(StoreTest, TornTailRecordIsDropped) {
   EXPECT_EQ(s.totalSeconds, 60u);
   // Nothing but the header and the one clean record remains.
   const auto& healed = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
-  EXPECT_EQ(healed.size(), 8u + 20u + 7u);
+  EXPECT_EQ(healed.size(), 8u + 20u + 7u + 12u);
+}
+
+TEST_F(StoreTest, CurrentRecordHasStandardCrcFooter) {
+  ASSERT_TRUE(ReadingStatsStore::getInstance().addSession("/a.epub", NOW - 60, 120, 0, 100));
+
+  const auto& bytes = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
+  // Independently calculated CRC-32/ISO-HDLC of the 20-byte fixed part + path.
+  const uint8_t expected[] = {'R', 'S', 'F', '1', 27, 0, 0, 0, 0xEB, 0x66, 0x05, 0x47};
+  ASSERT_GE(bytes.size(), sizeof(expected));
+  EXPECT_TRUE(std::equal(expected, expected + sizeof(expected), bytes.end() - sizeof(expected)));
 }
 
 TEST_F(StoreTest, AppendKeepsExistingBytesAndGrowsByOneRecord) {
@@ -302,10 +342,194 @@ TEST_F(StoreTest, AppendKeepsExistingBytesAndGrowsByOneRecord) {
   ASSERT_TRUE(store.addSession("/b.epub", NOW - 30, 60, 100, 200));
 
   const auto& after = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
-  // Grew by exactly one record (20 fixed + path bytes); the previous bytes
-  // are untouched — a true append, not a full-file rewrite.
-  ASSERT_EQ(after.size(), before.size() + 20u + 7u);
+  // Grew by exactly one framed record; the previous bytes are untouched — a
+  // true append, not a full-file rewrite.
+  ASSERT_EQ(after.size(), before.size() + 20u + 7u + 12u);
   EXPECT_TRUE(std::equal(before.begin(), before.end(), after.begin()));
+}
+
+TEST_F(StoreTest, V1StoreMigratesOnAppendWithoutLosingSessions) {
+  auto& store = ReadingStatsStore::getInstance();
+  const auto oldBytes = serializeRawV1({rec("/a.epub", NOW - 60, 120), rec("/old.epub", NOW - 50, 30)});
+  setRawBytes(oldBytes);
+
+  ReadingStatsSummary s;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+  EXPECT_EQ(s.sessions, 2u);
+  EXPECT_EQ(s.totalSeconds, 150u);
+  EXPECT_EQ(fake::files["/.crosspoint/reading_stats.bin"]->bytes, oldBytes);  // reads do not migrate
+
+  ASSERT_TRUE(store.addSession("/b.epub", NOW - 30, 60, 0, 100));
+
+  const auto& migrated = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
+  ASSERT_GE(migrated.size(), 8u);
+  EXPECT_EQ(migrated[4], 2u);
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+  EXPECT_EQ(s.sessions, 3u);
+  EXPECT_EQ(s.totalSeconds, 210u);
+  EXPECT_EQ(s.distinctBooks, 3u);
+}
+
+TEST_F(StoreTest, EveryTornByteOfSecondRecordIsRepaired) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/a.epub", NOW - 60, 120, 0, 100));
+  ASSERT_TRUE(store.addSession("/b.epub", NOW - 50, 30, 0, 100));
+  const auto complete = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
+  constexpr size_t FIRST_END = 8 + 20 + 7 + 12;
+  constexpr size_t HEALED_BYTES = FIRST_END + 20 + 7 + 12;
+
+  for (size_t cut = FIRST_END; cut < complete.size(); ++cut) {
+    fake::reset();
+    setRawBytes(std::vector<uint8_t>(complete.begin(), complete.begin() + static_cast<std::ptrdiff_t>(cut)));
+    ASSERT_TRUE(store.addSession("/c.epub", NOW - 30, 60, 0, 100)) << "cut at " << cut;
+
+    const auto& healed = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
+    ASSERT_EQ(healed.size(), HEALED_BYTES) << "cut at " << cut;
+    EXPECT_TRUE(std::equal(complete.begin(), complete.begin() + FIRST_END, healed.begin())) << "cut at " << cut;
+    ReadingStatsSummary s;
+    ASSERT_TRUE(store.loadSummary(NOW, TZ, s)) << "cut at " << cut;
+    EXPECT_EQ(s.sessions, 2u) << "cut at " << cut;
+    EXPECT_EQ(s.totalSeconds, 180u) << "cut at " << cut;
+    EXPECT_EQ(s.distinctBooks, 2u) << "cut at " << cut;
+  }
+}
+
+TEST_F(StoreTest, MaxPathTornRecordFitsTheTailWindow) {
+  auto& store = ReadingStatsStore::getInstance();
+  const std::string pathA(512, 'a');
+  const std::string pathB(512, 'b');
+  const std::string pathC(512, 'c');
+  ASSERT_TRUE(store.addSession(pathA, NOW - 60, 120, 0, 100));
+  ASSERT_TRUE(store.addSession(pathB, NOW - 50, 30, 0, 100));
+  const auto complete = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
+  constexpr size_t FIRST_END = 8 + 20 + 512 + 12;
+  constexpr size_t RECORD_BYTES = 20 + 512 + 12;
+  const size_t cuts[] = {FIRST_END + 20, complete.size() - 13, complete.size() - 1};
+
+  for (const size_t cut : cuts) {
+    fake::reset();
+    setRawBytes(std::vector<uint8_t>(complete.begin(), complete.begin() + static_cast<std::ptrdiff_t>(cut)));
+    ASSERT_TRUE(store.addSession(pathC, NOW - 30, 60, 0, 100)) << "cut at " << cut;
+
+    const auto& healed = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
+    ASSERT_EQ(healed.size(), FIRST_END + RECORD_BYTES) << "cut at " << cut;
+    EXPECT_TRUE(std::equal(complete.begin(), complete.begin() + FIRST_END, healed.begin())) << "cut at " << cut;
+    ReadingStatsSummary s;
+    ASSERT_TRUE(store.loadSummary(NOW, TZ, s)) << "cut at " << cut;
+    EXPECT_EQ(s.sessions, 2u) << "cut at " << cut;
+    EXPECT_EQ(s.totalSeconds, 180u) << "cut at " << cut;
+  }
+}
+
+TEST_F(StoreTest, FooterMagicInsideTornPathDoesNotConfuseAppend) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/a.epub", NOW - 60, 120, 0, 100));
+  ASSERT_TRUE(store.addSession("/RSF1/RSF1.epub", NOW - 50, 30, 0, 100));
+  auto damaged = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
+  damaged.resize(damaged.size() - 12);  // scan meets both false path markers before the valid first footer
+  setRawBytes(damaged);
+
+  ASSERT_TRUE(store.addSession("/c.epub", NOW - 30, 60, 0, 100));
+
+  const auto& healed = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
+  ASSERT_EQ(healed.size(), 8u + 2u * (20u + 7u + 12u));
+  ReadingStatsSummary s;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+  EXPECT_EQ(s.sessions, 2u);
+  EXPECT_EQ(s.totalSeconds, 180u);
+  EXPECT_EQ(s.distinctBooks, 2u);
+}
+
+TEST_F(StoreTest, CorruptLastFooterDropsOnlyThatRecord) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/a.epub", NOW - 60, 120, 0, 100));
+  ASSERT_TRUE(store.addSession("/b.epub", NOW - 50, 30, 0, 100));
+  const auto complete = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
+  constexpr size_t FIRST_END = 8 + 20 + 7 + 12;
+  const size_t offsets[] = {complete.size() - 12,  // footer magic
+                            complete.size() - 8,   // body length
+                            complete.size() - 1,   // CRC
+                            FIRST_END + 20};       // body covered by CRC
+
+  for (const size_t offset : offsets) {
+    fake::reset();
+    auto damaged = complete;
+    damaged[offset] ^= 0x01;
+    setRawBytes(damaged);
+    ASSERT_TRUE(store.addSession("/c.epub", NOW - 30, 60, 0, 100)) << "corruption at " << offset;
+
+    const auto& healed = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
+    ASSERT_EQ(healed.size(), FIRST_END + 20u + 7u + 12u) << "corruption at " << offset;
+    EXPECT_TRUE(std::equal(complete.begin(), complete.begin() + FIRST_END, healed.begin()));
+    ReadingStatsSummary s;
+    ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+    EXPECT_EQ(s.sessions, 2u);
+    EXPECT_EQ(s.totalSeconds, 180u);
+  }
+}
+
+TEST_F(StoreTest, MissingFooterInTailWindowUsesFullRewriteFallback) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/a.epub", NOW - 60, 120, 0, 100));
+  auto& damaged = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
+  damaged.insert(damaged.end(), 1200, 'x');  // push the valid footer beyond the bounded window
+
+  ASSERT_TRUE(store.addSession("/b.epub", NOW - 30, 60, 0, 100));
+
+  ReadingStatsSummary s;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+  EXPECT_EQ(s.sessions, 2u);
+  EXPECT_EQ(s.totalSeconds, 180u);
+  EXPECT_EQ(fake::files["/.crosspoint/reading_stats.bin"]->bytes.size(), 2u * (8u + 20u + 7u + 12u) - 8u);
+}
+
+TEST_F(StoreTest, TailBufferAllocationFailureFallsBackToRewrite) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/a.epub", NOW - 60, 120, 0, 100));
+  fake::failAlloc = 0;
+
+  ASSERT_TRUE(store.addSession("/b.epub", NOW - 30, 60, 0, 100));
+
+  ReadingStatsSummary s;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+  EXPECT_EQ(s.sessions, 2u);
+  EXPECT_EQ(s.totalSeconds, 180u);
+}
+
+TEST_F(StoreTest, ColdAppendReadsOnlyHeaderAndBoundedTail) {
+  auto& store = ReadingStatsStore::getInstance();
+  for (int i = 0; i < 200; ++i) {
+    ASSERT_TRUE(store.addSession("/a.epub", NOW - 60 + i, 60, 0, 100));
+  }
+  fake::resetIoCounters();
+
+  ASSERT_TRUE(store.addSession("/b.epub", NOW - 30, 60, 0, 100));
+
+  EXPECT_EQ(fake::reads, 2u);  // one header read + one <=1088-byte tail read
+  EXPECT_EQ(fake::seeks, 2u);  // header and tail; no per-record seeks
+}
+
+TEST_F(StoreTest, HeaderOnlyCurrentStoreAcceptsFirstAppend) {
+  setRawBytes({'R', 'S', 'B', '1', 2, 0, 0, 0});
+  auto& store = ReadingStatsStore::getInstance();
+
+  ASSERT_TRUE(store.addSession("/a.epub", NOW - 60, 120, 0, 100));
+
+  ReadingStatsSummary s;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
+  EXPECT_EQ(s.sessions, 1u);
+  EXPECT_EQ(fake::files["/.crosspoint/reading_stats.bin"]->bytes.size(), 8u + 20u + 7u + 12u);
+}
+
+TEST_F(StoreTest, UnknownVersionStartsFreshOnAppend) {
+  setRawBytes({'R', 'S', 'B', '1', 99, 0, 0, 0, 1, 2, 3});
+
+  ASSERT_TRUE(ReadingStatsStore::getInstance().addSession("/a.epub", NOW - 60, 120, 0, 100));
+
+  ReadingStatsSummary s;
+  ASSERT_TRUE(ReadingStatsStore::getInstance().loadSummary(NOW, TZ, s));
+  EXPECT_EQ(s.sessions, 1u);
+  EXPECT_EQ(fake::files["/.crosspoint/reading_stats.bin"]->bytes[4], 2u);
 }
 
 TEST_F(StoreTest, FailedAppendWriteFallsBackToRewrite) {
@@ -349,7 +573,7 @@ TEST_F(StoreTest, LoadCompactsMergedDayBookRows) {
   EXPECT_EQ(s.sessions, 40u);
   EXPECT_EQ(s.totalSeconds, 160u * 60u);
   const auto& bytes = fake::files["/.crosspoint/reading_stats.bin"]->bytes;
-  EXPECT_EQ(bytes.size(), 8u + 40u * (20u + 7u));
+  EXPECT_EQ(bytes.size(), 8u + 40u * (20u + 7u + 12u));
 
   // A second load sees the already-compacted store, same numbers.
   ASSERT_TRUE(store.loadSummary(NOW, TZ, s));
@@ -567,6 +791,189 @@ TEST_F(StoreTest, MonthlyRollupsMissingFileReadsAsAbsent) {
   std::vector<ReadingStatsMonthRollup> out;
   EXPECT_FALSE(store.loadMonthRollups(out));
   EXPECT_TRUE(out.empty());
+}
+
+TEST_F(StoreTest, UpdatePathRepointsRawAndMonthlyRecords) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/old.epub", NOW - 60, 120, 0, 100));
+  auto original = rollup(2026, 10);
+  original.books[0].path = "/old.epub";
+  ASSERT_TRUE(store.storeMonthRollups({original}));
+
+  ASSERT_TRUE(store.updatePath("/old.epub", "/new.epub"));
+
+  ReadingStatsSummary summary;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, summary));
+  ASSERT_EQ(summary.topBooks.size(), 1u);
+  EXPECT_EQ(summary.topBooks[0].path, "/new.epub");
+  std::vector<ReadingStatsMonthRollup> out;
+  ASSERT_TRUE(store.loadMonthRollups(out));
+  ASSERT_EQ(out.size(), 1u);
+  EXPECT_EQ(out[0].books[0].path, "/new.epub");
+  EXPECT_EQ(out[0].books[1].path, "/dir/b fb2.epub");
+}
+
+TEST_F(StoreTest, UpdatePathRepointsMonthlyRecordsWithoutRawStore) {
+  auto& store = ReadingStatsStore::getInstance();
+  auto original = rollup(2026, 10);
+  original.books[0].path = "/old.epub";
+  ASSERT_TRUE(store.storeMonthRollups({original}));
+  ASSERT_FALSE(Storage.exists("/.crosspoint/reading_stats.bin"));
+
+  ASSERT_TRUE(store.updatePath("/old.epub", "/new.epub"));
+
+  std::vector<ReadingStatsMonthRollup> out;
+  ASSERT_TRUE(store.loadMonthRollups(out));
+  ASSERT_EQ(out.size(), 1u);
+  EXPECT_EQ(out[0].books[0].path, "/new.epub");
+}
+
+TEST_F(StoreTest, RawBackupIsRecoveredWhenMainFileIsMissing) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/a.epub", NOW - 60, 120, 0, 100));
+  ASSERT_TRUE(Storage.rename("/.crosspoint/reading_stats.bin", "/.crosspoint/reading_stats.bak"));
+
+  ReadingStatsSummary summary;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, summary));
+  EXPECT_EQ(summary.sessions, 1u);
+  EXPECT_EQ(summary.totalSeconds, 120u);
+  EXPECT_TRUE(Storage.exists("/.crosspoint/reading_stats.bin"));
+  EXPECT_FALSE(Storage.exists("/.crosspoint/reading_stats.bak"));
+}
+
+TEST_F(StoreTest, AddSessionRecoversRawBackupBeforeAppending) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/a.epub", NOW - 60, 120, 0, 100));
+  ASSERT_TRUE(Storage.rename("/.crosspoint/reading_stats.bin", "/.crosspoint/reading_stats.bak"));
+
+  ASSERT_TRUE(store.addSession("/b.epub", NOW - 30, 60, 0, 100));
+
+  ReadingStatsSummary summary;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, summary));
+  EXPECT_EQ(summary.sessions, 2u);
+  EXPECT_EQ(summary.totalSeconds, 180u);
+}
+
+TEST_F(StoreTest, MonthlyBackupIsRecoveredWhenMainFileIsMissing) {
+  auto& store = ReadingStatsStore::getInstance();
+  const auto original = rollup(2026, 10);
+  ASSERT_TRUE(store.storeMonthRollups({original}));
+  ASSERT_TRUE(Storage.rename("/.crosspoint/reading_stats_monthly.bin", "/.crosspoint/reading_stats_monthly.bak"));
+
+  std::vector<ReadingStatsMonthRollup> out;
+  ASSERT_TRUE(store.loadMonthRollups(out));
+  ASSERT_EQ(out.size(), 1u);
+  expectRollupEq(original, out[0]);
+  EXPECT_TRUE(Storage.exists("/.crosspoint/reading_stats_monthly.bin"));
+  EXPECT_FALSE(Storage.exists("/.crosspoint/reading_stats_monthly.bak"));
+}
+
+TEST_F(StoreTest, FailedRawPromotionRestoresPreviousStore) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/old.epub", NOW - 60, 120, 0, 100));
+  fake::failRename = 1;  // final -> backup succeeds; temp -> final fails
+
+  EXPECT_FALSE(store.updatePath("/old.epub", "/new.epub"));
+
+  EXPECT_TRUE(Storage.exists("/.crosspoint/reading_stats.bin"));
+  EXPECT_FALSE(Storage.exists("/.crosspoint/reading_stats.bak"));
+  ReadingStatsSummary summary;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, summary));
+  ASSERT_EQ(summary.topBooks.size(), 1u);
+  EXPECT_EQ(summary.topBooks[0].path, "/old.epub");
+}
+
+TEST_F(StoreTest, FailedMonthlyPromotionRestoresPreviousStore) {
+  auto& store = ReadingStatsStore::getInstance();
+  const auto original = rollup(2026, 10);
+  ASSERT_TRUE(store.storeMonthRollups({original}));
+  fake::failRename = 1;  // final -> backup succeeds; temp -> final fails
+
+  EXPECT_FALSE(store.storeMonthRollups({rollup(2026, 11)}));
+
+  std::vector<ReadingStatsMonthRollup> out;
+  ASSERT_TRUE(store.loadMonthRollups(out));
+  ASSERT_EQ(out.size(), 1u);
+  expectRollupEq(original, out[0]);
+}
+
+TEST_F(StoreTest, FailedRawTempClosePreservesPreviousStore) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/old.epub", NOW - 60, 120, 0, 100));
+  fake::failClosePath = "/.crosspoint/reading_stats.tmp";
+
+  EXPECT_FALSE(store.updatePath("/old.epub", "/new.epub"));
+
+  ReadingStatsSummary summary;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, summary));
+  ASSERT_EQ(summary.topBooks.size(), 1u);
+  EXPECT_EQ(summary.topBooks[0].path, "/old.epub");
+}
+
+TEST_F(StoreTest, FailedMonthlyTempClosePreservesPreviousStore) {
+  auto& store = ReadingStatsStore::getInstance();
+  const auto original = rollup(2026, 10);
+  ASSERT_TRUE(store.storeMonthRollups({original}));
+  fake::failClosePath = "/.crosspoint/reading_stats_monthly.tmp";
+
+  EXPECT_FALSE(store.storeMonthRollups({rollup(2026, 11)}));
+
+  std::vector<ReadingStatsMonthRollup> out;
+  ASSERT_TRUE(store.loadMonthRollups(out));
+  ASSERT_EQ(out.size(), 1u);
+  expectRollupEq(original, out[0]);
+}
+
+TEST_F(StoreTest, SummarySkipsMonthlyBookPayloads) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.storeMonthRollups({rollup(2026, 10), rollup(2026, 11)}));
+  fake::resetIoCounters();
+
+  ReadingStatsSummary summary;
+  ASSERT_TRUE(store.loadSummary(NOW, TZ, summary));
+
+  EXPECT_EQ(summary.sessions, 0u);
+  // One header, two fixed month records and four fixed book records. The
+  // four variable-length paths are sought over, never read or materialized.
+  EXPECT_EQ(fake::reads, 7u);
+  EXPECT_EQ(fake::seeks, 4u);
+}
+
+TEST_F(StoreTest, SummaryRejectsTruncatedMonthlyBookPayload) {
+  auto bytes = serializeMonthRollups({rollup(2026, 10)});
+  bytes.resize(bytes.size() - 1);
+  fake::add("/.crosspoint/reading_stats_monthly.bin",
+            std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+
+  ReadingStatsSummary summary;
+  EXPECT_FALSE(ReadingStatsStore::getInstance().loadSummary(NOW, TZ, summary));
+  EXPECT_EQ(summary.sessions, 0u);
+}
+
+TEST_F(StoreTest, SummaryReadsV1MonthlyHeaders) {
+  const auto bytes = serializeMonthRollupsV1({rollup(2026, 10)});
+  fake::add("/.crosspoint/reading_stats_monthly.bin",
+            std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+  fake::resetIoCounters();
+
+  ReadingStatsSummary summary;
+  ASSERT_TRUE(ReadingStatsStore::getInstance().loadSummary(NOW, TZ, summary));
+  EXPECT_EQ(summary.sessions, 0u);
+  EXPECT_EQ(fake::reads, 4u);
+  EXPECT_EQ(fake::seeks, 2u);
+}
+
+TEST_F(StoreTest, LoadHistoryClearsOutputsWhenBackupRecoveryFails) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/a.epub", NOW - 60, 120, 0, 100));
+  ASSERT_TRUE(Storage.rename("/.crosspoint/reading_stats.bin", "/.crosspoint/reading_stats.bak"));
+  fake::failRename = 0;  // recovery itself fails
+  std::vector<ReadingSessionRecord> records{rec("/stale.epub", NOW - 30, 60)};
+  std::vector<ReadingStatsMonthRollup> rollups{rollup(2026, 10)};
+
+  EXPECT_FALSE(store.loadHistory(NOW, TZ, records, rollups));
+  EXPECT_TRUE(records.empty());
+  EXPECT_TRUE(rollups.empty());
 }
 
 TEST_F(StoreTest, MonthlyRollupsGarbageFileReadsAsAbsent) {

@@ -6,6 +6,7 @@
 #include <HalStorage.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <PerformanceTrace.h>
 #include <Serialization.h>
 
 #include <algorithm>
@@ -907,6 +908,7 @@ std::unique_ptr<Page> Section::loadPageAt(const int page) const {
 }
 
 std::unique_ptr<Page> Section::loadPage(const int page) {
+  PERF_TRACE_SCOPE_DETAIL("section.load_page", page);
   if (page < 0) {
     return nullptr;
   }

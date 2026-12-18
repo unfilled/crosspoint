@@ -17,6 +17,7 @@
 #include <I18n.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <PerformanceTrace.h>
 #include <TrustedTime.h>
 #include <WiFi.h>
 #include <esp_system.h>
@@ -369,9 +370,9 @@ bool EpubReaderActivity::loadBook() {
 
   HalFile f;
   if (Storage.openFileForRead("ERS", epub->getCachePath() + "/progress.bin", f)) {
-    uint8_t data[10];
+    uint8_t data[12];
     int dataSize = f.read(data, sizeof(data));
-    if (dataSize == 4 || dataSize == 6 || dataSize == 10) {
+    if (dataSize == 4 || dataSize == 6 || dataSize == 8 || dataSize == 10 || dataSize == 12) {
       currentSpineIndex = data[0] + (data[1] << 8);
       nextPageNumber = data[2] + (data[3] << 8);
       if (nextPageNumber == UINT16_MAX) {
@@ -381,10 +382,10 @@ bool EpubReaderActivity::loadBook() {
       cachedSpineIndex = currentSpineIndex;
       LOG_DBG("ERS", "Loaded cache: %d, %d", currentSpineIndex, nextPageNumber);
     }
-    if (dataSize == 6) {
+    if (dataSize == 6 || dataSize == 8 || dataSize == 10 || dataSize == 12) {
       cachedChapterTotalPageCount = data[4] + (data[5] << 8);
-    } else if (dataSize == 10) {
-      cachedChapterTotalPageCount = data[4] + (data[5] << 8);
+    }
+    if (dataSize == 10 || dataSize == 12) {
       cachedVisibleTextOffset = static_cast<uint32_t>(data[6]) | (static_cast<uint32_t>(data[7]) << 8) |
                                 (static_cast<uint32_t>(data[8]) << 16) | (static_cast<uint32_t>(data[9]) << 24);
     }
@@ -1152,7 +1153,11 @@ void EpubReaderActivity::loop() {
     }
     const bool forward = pendingManualTurn > 0;
     pendingManualTurn = 0;
+    const bool traceTurn = perftrace::isEnabled();
+    const uint32_t traceStartedAtMs = traceTurn ? millis() : 0;
     const bool succeeded = pageTurn(forward);
+    pageTurnTracePending = succeeded && traceTurn;
+    pageTurnTraceStartedAtMs = traceStartedAtMs;
     notePageTurn(forward, succeeded);
     if (succeeded && pendingManualTurnTouch) haptic_feedback::touchAction();
     pendingManualTurnTouch = false;
@@ -1209,7 +1214,11 @@ void EpubReaderActivity::loop() {
     return;
   }
 
+  const bool traceTurn = perftrace::isEnabled();
+  const uint32_t traceStartedAtMs = traceTurn ? millis() : 0;
   const bool succeeded = pageTurn(!prevTriggered);
+  pageTurnTracePending = succeeded && traceTurn;
+  pageTurnTraceStartedAtMs = traceStartedAtMs;
   notePageTurn(!prevTriggered, succeeded);
   if (succeeded && (touch.prev || touch.next)) haptic_feedback::touchAction();
   requestUpdate();
@@ -2335,6 +2344,7 @@ void EpubReaderActivity::renderBook() {
 
   if (currentSpineIndex != lastSavedSpineIndex || section->currentPage != lastSavedPage ||
       section->pageCount != lastSavedPageCount) {
+    PERF_TRACE_SCOPE_DETAIL("reader.save_progress", section->currentPage);
     if (saveProgress(currentSpineIndex, section->currentPage, section->estimatedTotalPages())) {
       lastSavedSpineIndex = currentSpineIndex;
       lastSavedPage = section->currentPage;
@@ -2453,6 +2463,8 @@ void EpubReaderActivity::rememberCurrentContentOffset() {
 void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int orientedMarginTop,
                                         const int orientedMarginRight, const int orientedMarginBottom,
                                         const int orientedMarginLeft) {
+  // Trace detail identifies the render path: 0=B/W, 1=tiled async,
+  // 2=tiled synchronous, 3=full-frame grayscale.
   const auto t0 = millis();
   const int fontId = SETTINGS.getReaderFontId();
   ImageBlock::clearRenderFailures();
@@ -2602,6 +2614,15 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
       renderer.cleanupGrayscaleWithFrameBuffer();
       const auto tEnd = millis();
 
+      perftrace::record("reader.prewarm", tPrewarm - t0, 1);
+      perftrace::record("reader.bw_render", tBwRender - tPrewarm, 1);
+      perftrace::record("reader.display_base", tDisplay - tBwRender, 1);
+      perftrace::record("reader.gray_render", tGrayRender - tDisplay, 1);
+      perftrace::record("reader.gray_wait", tWait - tGrayRender, 1);
+      perftrace::record("reader.gray_write", tGrayWrite - tWait, 1);
+      perftrace::record("reader.gray_display", tGrayDisplay - tGrayWrite, 1);
+      perftrace::record("reader.gray_cleanup", tEnd - tGrayDisplay, 1);
+      perftrace::record("reader.render_total", tEnd - t0, 1);
       LOG_DBG("ERS",
               "Page render (tiled async): prewarm=%lums bw_render=%lums display=%lums gray_render=%lums "
               "wait=%lums gray_write=%lums gray_display=%lums cleanup=%lums total=%lums (planes buffered: %d)",
@@ -2652,6 +2673,14 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
         const auto tCleanup = millis();
 
         const auto tEnd = millis();
+        perftrace::record("reader.prewarm", tPrewarm - t0, 2);
+        perftrace::record("reader.bw_render", tBwRender - tPrewarm, 2);
+        perftrace::record("reader.display_base", tDisplay - tBwRender, 2);
+        perftrace::record("reader.gray_lsb", tGrayLsb - tDisplay, 2);
+        perftrace::record("reader.gray_msb", tGrayMsb - tGrayLsb, 2);
+        perftrace::record("reader.gray_display", tGrayDisplay - tGrayMsb, 2);
+        perftrace::record("reader.gray_cleanup", tCleanup - tGrayDisplay, 2);
+        perftrace::record("reader.render_total", tEnd - t0, 2);
         LOG_DBG("ERS",
                 "Page render (tiled): prewarm=%lums bw_render=%lums display=%lums gray_lsb=%lums "
                 "gray_msb=%lums gray_display=%lums cleanup=%lums total=%lums",
@@ -2687,6 +2716,15 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
       const auto tBwRestore = millis();
 
       const auto tEnd = millis();
+      perftrace::record("reader.prewarm", tPrewarm - t0, 3);
+      perftrace::record("reader.bw_render", tBwRender - tPrewarm, 3);
+      perftrace::record("reader.display_base", tDisplay - tBwRender, 3);
+      perftrace::record("reader.bw_store", tBwStore - tDisplay, 3);
+      perftrace::record("reader.gray_lsb", tGrayLsb - tBwStore, 3);
+      perftrace::record("reader.gray_msb", tGrayMsb - tGrayLsb, 3);
+      perftrace::record("reader.gray_display", tGrayDisplay - tGrayMsb, 3);
+      perftrace::record("reader.bw_restore", tBwRestore - tGrayDisplay, 3);
+      perftrace::record("reader.render_total", tEnd - t0, 3);
       LOG_DBG("ERS",
               "Page render: prewarm=%lums bw_render=%lums display=%lums bw_store=%lums "
               "gray_lsb=%lums gray_msb=%lums gray_display=%lums bw_restore=%lums total=%lums",
@@ -2694,6 +2732,10 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
               tGrayMsb - tGrayLsb, tGrayDisplay - tGrayMsb, tBwRestore - tGrayDisplay, tEnd - t0);
     } else {
       const auto tEnd = millis();
+      perftrace::record("reader.prewarm", tPrewarm - t0, 0);
+      perftrace::record("reader.bw_render", tBwRender - tPrewarm, 0);
+      perftrace::record("reader.display_base", tDisplay - tBwRender, 0);
+      perftrace::record("reader.render_total", tEnd - t0, 0);
       LOG_DBG("ERS", "Page render: prewarm=%lums bw_render=%lums display=%lums total=%lums", tPrewarm - t0,
               tBwRender - tPrewarm, tDisplay - tBwRender, tEnd - t0);
     }

@@ -1,0 +1,4 @@
+add_executable(PerfTraceBufferTest PerfTraceBufferTest.cpp)
+target_link_libraries(PerfTraceBufferTest PRIVATE crosspoint_test_common GTest::gtest_main)
+target_include_directories(PerfTraceBufferTest PRIVATE ${REPO_ROOT}/lib/Logging)
+gtest_discover_tests(PerfTraceBufferTest)

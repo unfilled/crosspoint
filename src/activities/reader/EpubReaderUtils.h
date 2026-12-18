@@ -4,6 +4,7 @@
 #include <Epub/PageLink.h>
 #include <Logging.h>
 
+#include <algorithm>
 #include <optional>
 #include <vector>
 
@@ -19,21 +20,36 @@ inline bool saveProgress(const Epub& epub, int spineIndex, int pageNumber, int p
     LOG_ERR("ERS", "Progress values out of range: spine=%d page=%d count=%d", spineIndex, pageNumber, pageCount);
     return false;
   }
-  uint8_t data[10];
+  const int spineCount = epub.getSpineItemsCount();
+  int percent = 0;
+  if (spineCount > 0 && spineIndex == spineCount) {
+    percent = 100;
+  } else if (spineIndex < spineCount && epub.getBookSize() != 0) {
+    float fraction = 0.0f;
+    if (pageCount > 0 && pageNumber != UINT16_MAX) {
+      fraction = std::clamp(float(pageNumber) / pageCount, 0.0f, 1.0f);
+    }
+    percent = std::clamp(static_cast<int>(epub.calculateProgress(spineIndex, fraction) * 100 + 0.5f), 0, 100);
+  }
+
+  uint8_t data[12];
   data[0] = spineIndex & 0xFF;
   data[1] = (spineIndex >> 8) & 0xFF;
   data[2] = pageNumber & 0xFF;
   data[3] = (pageNumber >> 8) & 0xFF;
   data[4] = pageCount & 0xFF;
   data[5] = (pageCount >> 8) & 0xFF;
-  size_t dataSize = 6;
+  size_t percentOffset = 6;
   if (visibleTextOffset.has_value()) {
     data[6] = *visibleTextOffset & 0xFF;
     data[7] = (*visibleTextOffset >> 8) & 0xFF;
     data[8] = (*visibleTextOffset >> 16) & 0xFF;
     data[9] = (*visibleTextOffset >> 24) & 0xFF;
-    dataSize = sizeof(data);
+    percentOffset = 10;
   }
+  data[percentOffset] = percent & 0xFF;
+  data[percentOffset + 1] = (percent >> 8) & 0xFF;
+  const size_t dataSize = percentOffset + 2;
   if (!ProgressFile::writeAtomic(epub.getCachePath(), data, dataSize)) {
     return false;
   }

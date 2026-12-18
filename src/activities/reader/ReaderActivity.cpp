@@ -5,6 +5,7 @@
 #include <HalStorage.h>
 #include <KOReaderDocumentId.h>
 #include <Memory.h>
+#include <PerformanceTrace.h>
 #include <TrustedTime.h>
 
 #include <algorithm>
@@ -96,6 +97,7 @@ void ReaderActivity::rememberBookOnceRendered() {
 }
 
 void ReaderActivity::onExit() {
+  PERF_TRACE_SCOPE("reader.exit");
   Activity::onExit();
 
   // Keep rebuildable font buffers from pinning the heap between reading sessions.
@@ -254,7 +256,11 @@ void ReaderActivity::loop() {
   const bool skip =
       !fromTilt && SETTINGS.longPressButtonBehavior == SETTINGS.CHAPTER_SKIP && heldMs >= ReaderUtils::SKIP_HOLD_MS;
 
+  const bool traceTurn = perftrace::isEnabled();
+  const uint32_t traceStartedAtMs = traceTurn ? millis() : 0;
   const bool changed = skip ? skipPages(prevTriggered ? -10 : 10) : pageTurn(!prevTriggered);
+  pageTurnTracePending = changed && traceTurn;
+  pageTurnTraceStartedAtMs = traceStartedAtMs;
   // A skip is navigation, not reading: it never counts toward session dwell.
   notePageTurn(!skip && !prevTriggered, changed);
   if (changed && (touch.prev || touch.next)) haptic_feedback::touchAction(skip);
@@ -263,6 +269,7 @@ void ReaderActivity::loop() {
 
 void ReaderActivity::render(RenderLock&&) {
   if (isAtEndOfBook()) {
+    pageTurnTracePending = false;
     if (!endOfBookOptions) {
       endOfBookOptions = makeUniqueNoThrow<EndOfBookOptions>(renderer);
       if (!endOfBookOptions) LOG_ERR("READER", "OOM: EndOfBookOptions");
@@ -283,6 +290,10 @@ void ReaderActivity::render(RenderLock&&) {
   }
 
   renderBook();
+  if (pageTurnTracePending) {
+    perftrace::recordElapsed("reader.page_turn", pageTurnTraceStartedAtMs, getProgressBasisPoints());
+    pageTurnTracePending = false;
+  }
   readerSession.onRenderComplete(millis(), trustedtime::trustedNow(), getProgressBasisPoints());
 }
 

@@ -14,10 +14,12 @@
 //
 // File format (docs/file-formats.md): /.crosspoint/reading_stats.bin
 //   header  8 bytes: "RSB1" + u32 version (little-endian)
-//   record  20 bytes fixed + path bytes:
+//   record  20 bytes fixed + path bytes + 12-byte v2 footer:
 //           i64 startEpoch, u32 durationSec, u16 startProgressBp,
 //           u16 endProgressBp, u16 pathLen, u16 reserved(0), char path[pathLen]
-// A torn tail record (power loss mid-append) is dropped on read.
+//           "RSF1", u32 bodyBytes (20 + pathLen), u32 crc32(body)
+// V1 records have no footer and are migrated on the next append. A torn tail
+// record (power loss mid-append) is dropped on read and truncated before append.
 
 #include <cstddef>
 #include <cstdint>
@@ -202,20 +204,21 @@ class ReadingStatsStore {
     return instance;
   }
 
-  // Appends one session. Fast path appends the record at the tail (raw SdFat
-  // oflags via open(); the tail is scanned and a torn record truncated first);
-  // a foreign or corrupt store falls back to a full stream-rewrite.
+  // Appends one session. The V2 fast path validates at most two maximum-size
+  // records at the tail and truncates a torn suffix before O_APPEND. V1 and
+  // stores without a valid tail use the recoverable full stream-rewrite.
   bool addSession(const std::string& bookPath, int64_t startEpoch, uint32_t durationSec, uint16_t startProgressBp,
                   uint16_t endProgressBp);
-  // Re-point rows after a book rename (called from the file browser).
+  // Re-point rows after a book rename in both raw and monthly stores.
   bool updatePath(const std::string& oldPath, const std::string& newPath);
-  // Reads the raw store, runs the completed-month rollover and aggregates
-  // the raw window (current + previous month) for the summary screen;
-  // streakDays is stitched into the rollups so long streaks stay true.
+  // Reads the raw store, runs the completed-month rollover when needed and
+  // aggregates the raw window (current + previous month) for the summary
+  // screen. Only monthly headers are loaded for streaks outside that window.
   bool loadSummary(int64_t nowEpoch, int32_t tzOffsetSec, ReadingStatsSummary& out);
   // Monthly rollups (stats v2). loadMonthRollups returns false when the file
-  // is absent or unparsable (out is empty either way); storeMonthRollups
-  // rewrites the file through temp+rename like the session store.
+  // is absent or unparsable (out is empty either way). Full rewrites retain a
+  // .bak until the temp file is promoted and recover it after an interrupted
+  // replacement, for both monthly and raw stores.
   bool loadMonthRollups(std::vector<ReadingStatsMonthRollup>& out);
   bool storeMonthRollups(const std::vector<ReadingStatsMonthRollup>& rollups);
   // Raw records + monthly rollups for the history screens, after running the

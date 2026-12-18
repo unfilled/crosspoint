@@ -12,6 +12,7 @@
 #include <LibraryBuilder.h>
 #include <LibraryIndexFile.h>
 #include <Memory.h>
+#include <PerformanceTrace.h>
 #include <TrustedTime.h>
 #include <Utf8.h>
 #include <Xtc.h>
@@ -202,9 +203,11 @@ void HomeActivity::loadGridCover(RecentBook& book, int height, bool& showingLoad
   book.coverBmpPath.clear();
 }
 
-void HomeActivity::loadRecentCovers(int coverHeight) {
+bool HomeActivity::loadRecentCovers(int coverHeight) {
+  PERF_TRACE_SCOPE("home.load_covers");
   recentsLoading = true;
   bool showingLoading = false;
+  bool repaintNeeded = false;
   Rect popupRect;
 
   int progress = 0;
@@ -213,7 +216,9 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
     // would rescale the dithered thumb at draw time and alias badly.
     const int thumbHeight = coverGridUi ? coverGridUi->thumbHeightFor() : coverHeight;
     if (coverGridUi) {
+      const std::string previousCoverPath = book.coverBmpPath;
       loadGridCover(book, thumbHeight, showingLoading, popupRect);
+      repaintNeeded = repaintNeeded || previousCoverPath != book.coverBmpPath;
       ++progress;
       if (showingLoading) GUI.fillPopupProgress(renderer, popupRect, progress * 100 / recentBooks.size());
       continue;
@@ -278,9 +283,11 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
 
   recentsLoaded = true;
   recentsLoading = false;
+  return repaintNeeded || showingLoading;
 }
 
 void HomeActivity::onEnter() {
+  PERF_TRACE_SCOPE("home.on_enter");
   Activity::onEnter();
 
   hasOpdsServers = OPDS_STORE.hasServers();
@@ -317,6 +324,7 @@ void HomeActivity::refreshDashboardStats() {
   // Dashboard cards (this fork): fresh load of the reading summary — sessions
   // append on reader exit/sleep, so a cached summary could show stale days.
   if (!coverGridUi) return;
+  PERF_TRACE_SCOPE("home.dashboard_stats");
   const int64_t now = trustedtime::trustedNow();
   if (now <= 0) return;  // untrusted clock: keep whatever was loaded
   const int32_t tz = readingStatsTzOffsetSec(now);
@@ -589,6 +597,7 @@ void HomeActivity::loop() {
 }
 
 void HomeActivity::render(RenderLock&&) {
+  PERF_TRACE_SCOPE_DETAIL("home.render", firstRenderDone ? 1 : 0);
   const auto& metrics = UITheme::getInstance().getMetrics();
   const auto pageWidth = renderer.getScreenWidth();
   const auto pageHeight = renderer.getScreenHeight();
@@ -620,9 +629,11 @@ void HomeActivity::render(RenderLock&&) {
       firstRenderDone = true;
       requestUpdate();
     } else if (!recentsLoaded && !recentsLoading) {
-      loadRecentCovers(CoverGridHomeUi::THUMB_HEIGHT);
+      const bool repaintNeeded = loadRecentCovers(CoverGridHomeUi::THUMB_HEIGHT);
       coverGridUi->refreshCoverPaths();
-      requestUpdate();
+      // Cached covers were already painted above; only changed pixels or a
+      // transient Loading popup justify another physical refresh.
+      if (repaintNeeded) requestUpdate();
     }
     return;
   }

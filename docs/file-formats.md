@@ -4,6 +4,29 @@ These formats describe the SD-card cache files under `/.crosspoint/epub_<hash>/`
 All POD fields are written in the ESP32 little-endian representation used by
 `Serialization.h`; strings are length-prefixed UTF-8.
 
+## `progress.bin`
+
+EPUB progress has no header; its byte length identifies the layout. Every
+field is little-endian. The common prefix is `u16 spineIndex` and
+`u16 pageNumber`.
+
+| Size | Fields after the common prefix |
+| --- | --- |
+| 4 bytes | None (legacy). |
+| 6 bytes | `u16 pageCount` (legacy). |
+| 8 bytes | `u16 pageCount`, `u16 displayPercent` (current without a text offset). |
+| 10 bytes | `u16 pageCount`, `u32 visibleTextOffset` (legacy). |
+| 12 bytes | `u16 pageCount`, `u32 visibleTextOffset`, `u16 displayPercent` (current with a text offset). |
+
+`displayPercent` is the already rounded whole-book percentage in the range
+0–100. The reader writes it when saving progress, so Home can render badges
+without loading `book.bin` and every spine entry. Home still accepts the legacy
+4/6/10-byte layouts and calculates their percentage through the old metadata
+path; the file is upgraded on the next reader save. A zero text offset is valid
+and does not indicate that the offset field is absent.
+
+XTC progress retains its separate 4-byte page-index format.
+
 ## `book.bin`
 
 ### Version 10
@@ -737,13 +760,9 @@ Written by `src/util/ReadingStats.cpp` from
 "emit-worthy" bar the plugin event uses: trusted wall clock and at least
 ~10 s of active page dwell.
 
-### Version 1
-
 Header (8 bytes): magic `"RSB1"` + u32 format version, little-endian.
-An unknown header is discarded (the next append rewrites from scratch);
-there is no migration machinery yet.
-
-Records: 20-byte fixed part + path bytes, all little-endian:
+An unknown header is discarded (the next append rewrites from scratch).
+Both known versions share this 20-byte fixed part and path body:
 
 ```text
 [i64 startEpoch]      trusted Unix time of session start
@@ -755,15 +774,59 @@ Records: 20-byte fixed part + path bytes, all little-endian:
 [pathLen bytes]       book path, UTF-8, no terminator
 ```
 
+### Version 2 (current)
+
+Every record body is followed by a 12-byte footer:
+
+```text
+[4 bytes "RSF1"]      frame marker
+[u32 bodyBytes]       20 + pathLen
+[u32 crc32]           CRC of the fixed part and path
+```
+
+The CRC is CRC-32/ISO-HDLC: reflected polynomial `0xEDB88320`, initial value
+and final XOR `0xFFFFFFFF`. The footer adds 12 bytes per session and lets the
+writer validate a bounded tail instead of scanning the complete two-month
+store before every append.
+
 Sessions are appended at the tail (raw SdFat `O_APPEND` via
-`HalStorage::open`); before appending, the tail is scanned and a torn record
-(power loss mid-flush) is truncated so later records never get stranded behind
-it. Book renames re-point stored paths through a full stream-rewrite, which is
-also the fallback for a foreign or corrupt store; deleting a book keeps its
-history rows.
+`HalStorage::open`). The append path reads the header and at most 1088 bytes
+(two maximum-size records) from the tail, then searches backwards for the
+newest footer with valid magic, consistent lengths and CRC. A complete maximum
+record remains covered even after a maximum-size record is torn at its last
+byte. If the newest valid record ends before the file, the incomplete suffix
+is truncated before the new record is written. A header-only V2 file is a valid
+empty store.
+
+A foreign file, a tail with no valid footer, or failure to allocate the bounded
+tail buffer falls back to the recoverable full stream-rewrite below. Full reads
+accept both V1 and V2. The first append to a V1 store performs one full rewrite
+to migrate all intact records plus the new session to V2; ordinary reads do not
+migrate it. A torn or CRC-invalid tail is dropped on read.
+
+### Version 1 (legacy)
+
+V1 records consist only of the common body, without magic, length or CRC
+footer. They remain readable, but do not support bounded-tail validation.
+
+Book renames re-point paths in both this raw store and
+`/.crosspoint/reading_stats_monthly.bin`; deleting a book keeps its history
+rows.
+
+Full rewrites of either statistics store check the temp file's write and close
+results, rename the current file to `.bak`, and then promote the temp file. A
+failed promotion restores the backup; a missing main file with a surviving
+`.bak` is recovered before the next read or append. Stale `.tmp` files are not
+trusted as committed data. Until backup cleanup completes, each store can
+temporarily occupy two complete copies on the SD card.
 
 Self-compaction: `loadSummary` merges sessions of the same book on the same
 local day into one record (summed duration, first start / last end progress)
 once the store exceeds 150 records and merging would remove at least a
 quarter. Every aggregated figure is a per-(day, book) sum and survives
 unchanged; only the raw session count shrinks to the merged row count.
+
+For ordinary Home and two-month summary loads, only fixed monthly headers are
+read and variable-length per-book paths are skipped with seeks. Full monthly
+book maps are loaded for history screens and for a completed-month rollover,
+where exact yearly book unions require them.

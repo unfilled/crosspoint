@@ -12,6 +12,7 @@
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Memory.h>
+#include <PerformanceTrace.h>
 #include <PNGdec.h>
 #include <Xtc.h>
 
@@ -586,6 +587,7 @@ void releaseSdFontCachesForDecode(const GfxRenderer& renderer) {
 }  // namespace
 
 void SleepActivity::onEnter() {
+  PERF_TRACE_SCOPE("sleep.screen_render");
   Activity::onEnter();
 
   const bool renderQuickResume =
@@ -737,7 +739,13 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool pre
                             (preserveBackground || SETTINGS.sleepScreenCoverFilter ==
                                                        CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::NO_FILTER);
 
-  if (!renderer.drawBitmap(bitmap, x, y, pageWidth, pageHeight, cropX, cropY, preserveBackground)) {
+  bool bitmapDrawn = false;
+  {
+    PERF_TRACE_SCOPE("sleep.bmp_draw");
+    bitmapDrawn = renderer.drawBitmap(bitmap, x, y, pageWidth, pageHeight, cropX, cropY, preserveBackground);
+  }
+  if (!bitmapDrawn) {
+    PERF_TRACE_SCOPE("sleep.display_base");
     renderer.displayBuffer(kSleepClean);
     return;
   }
@@ -760,25 +768,30 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool pre
   const bool absolute = hasGreyscale && renderer.grayscaleCapabilities(sleepGrayscaleMode(renderer)).supported();
   const BwFrameKeeper bwFrame(renderer, hasGreyscale && !absolute);
   if (!bwFrame.ready()) {
+    PERF_TRACE_SCOPE("sleep.display_base");
     renderer.displayBuffer(kSleepClean);
     return;
   }
-  if (absolute) {
-    cleanBeforeAbsoluteGray(renderer);
-    if (!renderer.displayGrayscaleBase(sleepGrayscaleMode(renderer))) return;
-  } else if (hasGreyscale) {
-    // OEM grayscale pipeline base. Must stay HALF: the gray nudge LUT is
-    // calibrated against the pixel state the single-pass HALF waveform leaves
-    // behind. A FULL (GC) base parks pixels in a different charge state and
-    // the differential nudge then lands unevenly (blotchy noise in gray areas).
-    renderer.displayGrayscaleBase(HalDisplay::HALF_REFRESH);
-  } else {
-    renderer.displayBuffer(kSleepClean);
+  {
+    PERF_TRACE_SCOPE("sleep.display_base");
+    if (absolute) {
+      cleanBeforeAbsoluteGray(renderer);
+      if (!renderer.displayGrayscaleBase(sleepGrayscaleMode(renderer))) return;
+    } else if (hasGreyscale) {
+      // OEM grayscale pipeline base. Must stay HALF: the gray nudge LUT is
+      // calibrated against the pixel state the single-pass HALF waveform leaves
+      // behind. A FULL (GC) base parks pixels in a different charge state and
+      // the differential nudge then lands unevenly (blotchy noise in gray areas).
+      renderer.displayGrayscaleBase(HalDisplay::HALF_REFRESH);
+    } else {
+      renderer.displayBuffer(kSleepClean);
+    }
   }
 
   if (hasGreyscale) {
     bool ready = true;
     for (const auto plane : {GfxRenderer::GRAYSCALE_LSB, GfxRenderer::GRAYSCALE_MSB}) {
+      PERF_TRACE_SCOPE_DETAIL("sleep.gray_plane", plane == GfxRenderer::GRAYSCALE_LSB ? 0 : 1);
       if (bitmap.rewindToData() != BmpReaderError::Ok) {
         ready = false;
         break;
@@ -801,10 +814,12 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool pre
       else
         renderer.copyGrayscaleMsbBuffers();
     }
-    if (ready)
+    if (ready) {
+      PERF_TRACE_SCOPE("sleep.display_gray");
       renderer.displayGrayBuffer();
-    else
+    } else {
       LOG_ERR("SLP", "Incomplete grayscale image; keeping the current display");
+    }
     renderer.setRenderMode(GfxRenderer::BW);
   }
 }

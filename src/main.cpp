@@ -16,6 +16,7 @@
 #include <HalTiltSensor.h>
 #include <I18n.h>
 #include <Logging.h>
+#include <PerformanceTrace.h>
 #include <SPI.h>
 #include <TrustedTime.h>
 #include <VectorFontSupport.h>
@@ -459,6 +460,7 @@ static bool holdSleepWhileUsbPowered() {
 
 // Enter deep sleep mode
 void enterDeepSleep(bool fromTimeout = false) {
+  const uint32_t sleepTraceStartedAtMs = millis();
   HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
   APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
 
@@ -468,9 +470,16 @@ void enterDeepSleep(bool fromTimeout = false) {
 
   // Stop Bluetooth before plugin delivery can start WiFi; a timeout defers delivery.
   deepSleepInProgress = true;
-  const bool bluetoothStopped = bleturner::beforeSleep(2000);
+  bool bluetoothStopped = false;
+  {
+    PERF_TRACE_SCOPE("sleep.ble_stop");
+    bluetoothStopped = bleturner::beforeSleep(2000);
+  }
   if (!bluetoothStopped) LOG_ERR("SLP", "Bluetooth did not stop; deferring sleep-event delivery");
-  deliverSleepPluginEvents(bluetoothStopped);
+  {
+    PERF_TRACE_SCOPE("sleep.plugin_events");
+    deliverSleepPluginEvents(bluetoothStopped);
+  }
 
   const bool isQuickResumeSleep =
       SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::QUICK_RESUME ||
@@ -480,22 +489,34 @@ void enterDeepSleep(bool fromTimeout = false) {
   // it visible until the first useful reader or home paint replaces it.
   APP_STATE.showBootScreen = false;
 
-  APP_STATE.saveToFile();
+  {
+    PERF_TRACE_SCOPE("sleep.state_save");
+    APP_STATE.saveToFile();
+  }
 
-  activityManager.goToSleep(fromTimeout);
+  {
+    PERF_TRACE_SCOPE("sleep.screen_and_reader_exit");
+    activityManager.goToSleep(fromTimeout);
+  }
 
-  if (isQuickResumeSleep) {
-    saveSleepFrameBuffer();
-  } else if (Storage.exists(SLEEP_FRAME_FILE)) {
-    // A stale Quick Resume frame must not replace the selected sleep screen during wake.
-    Storage.remove(SLEEP_FRAME_FILE);
+  {
+    PERF_TRACE_SCOPE("sleep.frame_save");
+    if (isQuickResumeSleep) {
+      saveSleepFrameBuffer();
+    } else if (Storage.exists(SLEEP_FRAME_FILE)) {
+      // A stale Quick Resume frame must not replace the selected sleep screen during wake.
+      Storage.remove(SLEEP_FRAME_FILE);
+    }
   }
 
   // Tear down WiFi so the modem power domain isn't held alive across deep sleep.
   // Wake from deep sleep is effectively a chip reset, so no state needs to survive.
-  if (WiFi.getMode() != WIFI_MODE_NULL) {
-    WiFi.disconnect(true);
-    WiFi.mode(WIFI_OFF);
+  {
+    PERF_TRACE_SCOPE("sleep.wifi_stop");
+    if (WiFi.getMode() != WIFI_MODE_NULL) {
+      WiFi.disconnect(true);
+      WiFi.mode(WIFI_OFF);
+    }
   }
 
 #if FREEINK_DEVICE_PICCO
@@ -507,8 +528,18 @@ void enterDeepSleep(bool fromTimeout = false) {
   const bool wakeOnHeldButton = false;
 #endif
 
-  halTiltSensor.deepSleep();
-  display.deepSleep();
+  {
+    PERF_TRACE_SCOPE("sleep.tilt_stop");
+    halTiltSensor.deepSleep();
+  }
+  {
+    PERF_TRACE_SCOPE("sleep.display_stop");
+    display.deepSleep();
+  }
+  // SD is still mounted here. The total stops before the dump; storage shutdown
+  // and the final power call cannot be followed by a filesystem write.
+  perftrace::recordElapsed("sleep.total_to_dump", sleepTraceStartedAtMs);
+  perftrace::flush();
   Storage.prepareForDeepSleep();
   LOG_DBG("MAIN", "Entering deep sleep");
 
@@ -654,6 +685,7 @@ void setup() {
     SETTINGS.readerMenuStyle = CrossPointSettings::READER_MENU_TOOLBAR;
   }
   SETTINGS.loadFromFile();
+  perftrace::setEnabled(SETTINGS.performanceTrace != 0);
   // Push the saved timezone's POSIX rule into the clock (migrating the legacy
   // UTC-offset setting on first boot after the update).
   timezones::applyToClock();

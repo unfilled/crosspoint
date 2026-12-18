@@ -7,6 +7,7 @@
 #include <HalDisplay.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <PerformanceTrace.h>
 #include <WiFi.h>
 
 #include <algorithm>
@@ -426,6 +427,9 @@ void SettingsActivity::toggleSelectedSetting() {
   const auto valuePtr = setting.valuePtr;  // rebuildSettings() replaces `setting`
   rebuildSettings();
   applyUiSettingChange(valuePtr);
+  if (valuePtr == &CrossPointSettings::performanceTrace) {
+    perftrace::setEnabled(SETTINGS.performanceTrace != 0, SETTINGS.performanceTrace != 0);
+  }
   // Rows can appear/disappear with a change (e.g. the footnote-back toggle).
   nav.selected = std::min(selectedSetting, static_cast<int>(settings.size()) - 1);
 }

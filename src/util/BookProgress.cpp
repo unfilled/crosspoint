@@ -17,29 +17,36 @@ uint32_t readLe32(const uint8_t* p) {
 }  // namespace
 
 int loadBookProgress(const std::string& path) {
-  uint8_t data[10]{};
+  uint8_t data[12]{};
   if (FsHelpers::hasReflowableBookExtension(path)) {
     // FB2: progress lives in the synthetic EPUB's cache, not beside the
     // source. Key off the EXPECTED synthetic path, not an existence check:
     // a finished-book prune may have deleted the conversion while its cache
     // (book.bin metadata + progress.bin) still answers for the badge. A
-    // never-converted book simply has no book.bin and fails the load below.
+    // never-converted book simply has no progress.bin and fails below.
     // Never builds: this runs per home entry and must not block on a
     // conversion (HomeActivity::coverContentPath follows the same rule).
     const std::string contentPath =
         FsHelpers::hasFb2Extension(path) ? Fb2::expectedEpubPath(path, "/.crosspoint") : path;
     if (contentPath.empty()) return -1;
-    // Metadata objects exceed the stack budget; only the featured book is loaded, once per entry.
     auto epub = makeUniqueNoThrow<Epub>(contentPath, "/.crosspoint");
     if (!epub) {
       LOG_ERR("HOME", "OOM: progress metadata");
       return -1;
     }
-    if (!epub->load(false, true)) return -1;
     HalFile file;
     if (!Storage.openFileForRead("HOME", epub->getCachePath() + "/progress.bin", file)) return -1;
     const int size = file.read(data, sizeof(data));
-    if (size != 4 && size != 6 && size != 10) return -1;
+    file.close();
+    if (size != 4 && size != 6 && size != 8 && size != 10 && size != 12) return -1;
+    if (size == 8 || size == 12) {
+      const int percent = data[size - 2] | (data[size - 1] << 8);
+      if (percent <= 100) return percent;  // Home need not load the full spine for a saved display value.
+    }
+
+    // Legacy 4/6/10-byte files have no display percent; calculate it once.
+    // They are upgraded the next time the reader saves progress.
+    if (!epub->load(false, true)) return -1;
     const int spine = data[0] | (data[1] << 8);
     const int page = data[2] | (data[3] << 8);
     const int total = size >= 6 ? data[4] | (data[5] << 8) : 0;

@@ -55,15 +55,16 @@ void ReadingStatsActivity::onEnter() {
 
   const int64_t now = trustedtime::trustedNow();
   ReadingStatsSummary summary;
-  READING_STATS_STORE.loadSummary(now, tzOffsetSec(now), summary);
+  const bool hasHistory = READING_STATS_STORE.loadSummary(now, tzOffsetSec(now), summary);
+  if (hasHistory) {
+    // Older months remain reachable even when the two-month window is empty.
+    rows.push_back({tr(STR_STATS_HISTORY_LINK), ">", {}, ROW_HISTORY});
+  }
   if (summary.sessions == 0) {
-    requestUpdate();  // buildScreen shows the empty-state text
+    requestUpdate();  // the history link remains available even without recent sessions
     return;
   }
   allBooks = summary.books;  // kept for the book-list screens opened from the counters
-
-  // Row 0: entry point to the month/year history screens.
-  rows.push_back({tr(STR_STATS_HISTORY_LINK), ">", {}, ROW_HISTORY});
 
   char value[24];
   const auto addSummaryRow = [this, &value](const char* label) {

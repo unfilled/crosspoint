@@ -2,6 +2,7 @@
 
 #include <HalStorage.h>
 #include <Logging.h>
+#include <Memory.h>
 
 #include <algorithm>
 #include <cstring>
@@ -12,14 +13,20 @@ namespace {
 
 constexpr char STATS_PATH[] = "/.crosspoint/reading_stats.bin";
 constexpr char STATS_TMP_PATH[] = "/.crosspoint/reading_stats.tmp";
-constexpr uint32_t FORMAT_VERSION = 1;
+constexpr char STATS_BAK_PATH[] = "/.crosspoint/reading_stats.bak";
+constexpr uint32_t FORMAT_VERSION = 2;
+constexpr uint32_t FORMAT_VERSION_V1 = 1;
 constexpr size_t HEADER_BYTES = 8;       // "RSB1" + u32 version
 constexpr size_t RECORD_FIXED = 20;      // fields below, little-endian
+constexpr size_t RECORD_FOOTER = 12;     // "RSF1" + u32 bodyBytes + u32 crc32
 constexpr uint16_t MAX_PATH_BYTES = 512;
+constexpr size_t MAX_RECORD_BYTES = RECORD_FIXED + MAX_PATH_BYTES + RECORD_FOOTER;
+constexpr size_t TAIL_WINDOW_BYTES = 2 * MAX_RECORD_BYTES;
 
 // Monthly rollup store (RSM1, stats v2): one record per completed month.
 constexpr char MONTHLY_PATH[] = "/.crosspoint/reading_stats_monthly.bin";
 constexpr char MONTHLY_TMP_PATH[] = "/.crosspoint/reading_stats_monthly.tmp";
+constexpr char MONTHLY_BAK_PATH[] = "/.crosspoint/reading_stats_monthly.bak";
 constexpr uint32_t MONTHLY_FORMAT_VERSION = 2;    // v2: per-book finished flag
 constexpr uint32_t MONTHLY_FORMAT_VERSION_V1 = 1;
 constexpr size_t MONTHLY_RECORD_FIXED = 20;       // fields below, little-endian
@@ -56,6 +63,20 @@ uint64_t getU64(const uint8_t* p) {
   return v;
 }
 
+uint32_t crc32Update(uint32_t crc, const uint8_t* data, const size_t size) {
+  for (size_t i = 0; i < size; ++i) {
+    crc ^= data[i];
+    for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+  }
+  return crc;
+}
+
+uint32_t recordCrc(const uint8_t* fixed, const char* path, const size_t pathLen) {
+  uint32_t crc = crc32Update(0xFFFFFFFFu, fixed, RECORD_FIXED);
+  crc = crc32Update(crc, reinterpret_cast<const uint8_t*>(path), pathLen);
+  return crc ^ 0xFFFFFFFFu;
+}
+
 // Writes the store header; false when the write itself failed.
 bool writeHeader(HalFile& out) {
   uint8_t header[HEADER_BYTES] = {'R', 'S', 'B', '1', 0, 0, 0, 0};
@@ -73,13 +94,17 @@ bool writeRecord(HalFile& out, const ReadingSessionRecord& rec) {
   putU16(fixed + 14, rec.endProgressBp);
   putU16(fixed + 16, static_cast<uint16_t>(rec.bookPath.size()));
   putU16(fixed + 18, 0);
+  uint8_t footer[RECORD_FOOTER] = {'R', 'S', 'F', '1', 0, 0, 0, 0, 0, 0, 0, 0};
+  putU32(footer + 4, static_cast<uint32_t>(RECORD_FIXED + rec.bookPath.size()));
+  putU32(footer + 8, recordCrc(fixed, rec.bookPath.data(), rec.bookPath.size()));
   if (out.write(fixed, sizeof(fixed)) != sizeof(fixed)) return false;
-  return out.write(rec.bookPath.data(), rec.bookPath.size()) == rec.bookPath.size();
+  if (out.write(rec.bookPath.data(), rec.bookPath.size()) != rec.bookPath.size()) return false;
+  return out.write(footer, sizeof(footer)) == sizeof(footer);
 }
 
-// Reads one record; false at EOF or on a torn tail (the caller treats both as
-// end-of-data, so a half-written append is simply dropped).
-bool readRecord(HalFile& in, ReadingSessionRecord& rec) {
+// Reads one record; false at EOF or on a torn/corrupt tail (the caller treats
+// both as end-of-data, so a half-written append is simply dropped).
+bool readRecord(HalFile& in, ReadingSessionRecord& rec, const uint32_t version) {
   uint8_t fixed[RECORD_FIXED];
   if (in.read(fixed, sizeof(fixed)) != static_cast<int>(sizeof(fixed))) return false;
   const uint16_t pathLen = getU16(fixed + 16);
@@ -87,6 +112,15 @@ bool readRecord(HalFile& in, ReadingSessionRecord& rec) {
   char path[MAX_PATH_BYTES + 1];
   if (in.read(path, pathLen) != pathLen) return false;
   path[pathLen] = '\0';
+  if (version == FORMAT_VERSION) {
+    uint8_t footer[RECORD_FOOTER];
+    if (in.read(footer, sizeof(footer)) != static_cast<int>(sizeof(footer)) ||
+        std::memcmp(footer, "RSF1", 4) != 0 ||
+        getU32(footer + 4) != RECORD_FIXED + pathLen ||
+        getU32(footer + 8) != recordCrc(fixed, path, pathLen)) {
+      return false;
+    }
+  }
   rec.startEpoch = static_cast<int64_t>(getU64(fixed));
   rec.durationSec = getU32(fixed + 8);
   rec.startProgressBp = getU16(fixed + 12);
@@ -95,18 +129,106 @@ bool readRecord(HalFile& in, ReadingSessionRecord& rec) {
   return true;
 }
 
-bool headerLooksValid(HalFile& in) {
+bool readHeader(HalFile& in, uint32_t& version) {
   uint8_t header[HEADER_BYTES];
-  if (in.read(header, sizeof(header)) != static_cast<int>(sizeof(header))) return false;
-  return std::memcmp(header, "RSB1", 4) == 0 && getU32(header + 4) == FORMAT_VERSION;
+  if (in.read(header, sizeof(header)) != static_cast<int>(sizeof(header)) ||
+      std::memcmp(header, "RSB1", 4) != 0) {
+    return false;
+  }
+  version = getU32(header + 4);
+  return version == FORMAT_VERSION || version == FORMAT_VERSION_V1;
 }
 
-// Full stream-rewrite through a temp file (one 20 B + path buffer live at a
+// Finds the newest CRC-valid record in a bounded tail window. Two maximum-size
+// records suffice to retain the last complete record before any torn append.
+bool findValidTail(HalFile& in, const size_t fileSize, size_t& validEnd) {
+  if (fileSize == HEADER_BYTES) {
+    validEnd = HEADER_BYTES;
+    return true;
+  }
+  const size_t windowBytes = std::min(fileSize - HEADER_BYTES, TAIL_WINDOW_BYTES);
+  const size_t windowStart = fileSize - windowBytes;
+  auto window = makeUniqueNoThrow<uint8_t[]>(windowBytes);
+  if (!window) {
+    LOG_ERR("STATS", "cannot allocate %u-byte tail buffer", static_cast<unsigned>(windowBytes));
+    return false;
+  }
+  if (!in.seekSet(windowStart) || in.read(window.get(), windowBytes) != static_cast<int>(windowBytes) ||
+      windowBytes < RECORD_FOOTER) {
+    return false;
+  }
+  for (size_t footerPos = windowBytes - RECORD_FOOTER;; --footerPos) {
+    const uint8_t* footer = window.get() + footerPos;
+    if (std::memcmp(footer, "RSF1", 4) == 0) {
+      const uint32_t bodyBytes = getU32(footer + 4);
+      if (bodyBytes > RECORD_FIXED && bodyBytes <= RECORD_FIXED + MAX_PATH_BYTES && bodyBytes <= footerPos &&
+          windowStart + footerPos - bodyBytes >= HEADER_BYTES) {
+        const uint8_t* body = footer - bodyBytes;
+        const uint16_t pathLen = getU16(body + 16);
+        if (pathLen > 0 && bodyBytes == RECORD_FIXED + pathLen &&
+            getU32(footer + 8) == recordCrc(body, reinterpret_cast<const char*>(body + RECORD_FIXED), pathLen)) {
+          validEnd = windowStart + footerPos + RECORD_FOOTER;
+          return true;
+        }
+      }
+    }
+    if (footerPos == 0) break;
+  }
+  return false;
+}
+
+// A missing main file with a surviving backup is the state left by a power
+// cut between the two renames below. Never create a fresh store over it.
+bool recoverStoreBackup(const char* path, const char* backupPath) {
+  if (Storage.exists(path) || !Storage.exists(backupPath)) return true;
+  if (!Storage.rename(backupPath, path)) {
+    LOG_ERR("STATS", "cannot recover backup store: %s", backupPath);
+    return false;
+  }
+  LOG_DBG("STATS", "recovered backup store: %s", backupPath);
+  return true;
+}
+
+// Keep the previous complete store until the new temp file is in place. FAT
+// rename cannot overwrite, so the old file temporarily lives under .bak.
+bool replaceStoreFile(const char* tmpPath, const char* path, const char* backupPath) {
+  if (!recoverStoreBackup(path, backupPath)) {
+    Storage.remove(tmpPath);
+    return false;
+  }
+  if (Storage.exists(path)) {
+    if (Storage.exists(backupPath) && !Storage.remove(backupPath)) {
+      LOG_ERR("STATS", "cannot remove stale backup store: %s", backupPath);
+      Storage.remove(tmpPath);
+      return false;
+    }
+    if (!Storage.rename(path, backupPath)) {
+      LOG_ERR("STATS", "cannot back up store: %s", path);
+      Storage.remove(tmpPath);
+      return false;
+    }
+  }
+  if (!Storage.rename(tmpPath, path)) {
+    LOG_ERR("STATS", "cannot promote temp store: %s", tmpPath);
+    if (Storage.exists(backupPath) && !Storage.exists(path) && !Storage.rename(backupPath, path)) {
+      LOG_ERR("STATS", "backup retained for next recovery: %s", backupPath);
+    }
+    return false;
+  }
+  // The new main file is authoritative even if stale-backup cleanup fails.
+  if (Storage.exists(backupPath) && !Storage.remove(backupPath)) {
+    LOG_ERR("STATS", "cannot remove committed backup store: %s", backupPath);
+  }
+  return true;
+}
+
+// Full stream-rewrite through a temp file (one fixed/path buffer live at a
 // time). Used by updatePath and as the addSession fallback for a foreign or
 // corrupt store; stopping at the first unreadable record also drops a torn
 // tail. `append` is written after the copied records; renameFrom/renameTo
-// re-point a book path.
+// re-point a book path. Both input versions are accepted; output is current.
 bool rewriteStore(const ReadingSessionRecord* append, const char* renameFrom, const char* renameTo) {
+  if (!recoverStoreBackup(STATS_PATH, STATS_BAK_PATH)) return false;
   HalFile in;
   const bool haveOld = Storage.openFileForRead("STATS", STATS_PATH, in);
   HalFile out;
@@ -117,11 +239,12 @@ bool rewriteStore(const ReadingSessionRecord* append, const char* renameFrom, co
   }
   bool ok = writeHeader(out);
   if (haveOld) {
-    if (!headerLooksValid(in)) {
+    uint32_t version = 0;
+    if (!readHeader(in, version)) {
       LOG_ERR("STATS", "unknown store format, starting fresh");
     } else {
       ReadingSessionRecord rec;
-      while (readRecord(in, rec)) {
+      while (readRecord(in, rec, version)) {
         if (renameFrom && rec.bookPath == renameFrom) rec.bookPath = renameTo;
         if (!writeRecord(out, rec)) {
           ok = false;
@@ -132,22 +255,20 @@ bool rewriteStore(const ReadingSessionRecord* append, const char* renameFrom, co
     in.close();
   }
   if (ok && append && !writeRecord(out, *append)) ok = false;
-  out.close();
+  if (!out.close()) {
+    LOG_ERR("STATS", "cannot close temp store");
+    ok = false;
+  }
   if (!ok) {
     Storage.remove(STATS_TMP_PATH);
     return false;
   }
-  Storage.remove(STATS_PATH);
-  if (!Storage.rename(STATS_TMP_PATH, STATS_PATH)) {
-    LOG_ERR("STATS", "cannot replace store");
-    Storage.remove(STATS_TMP_PATH);
-    return false;
-  }
-  return true;
+  return replaceStoreFile(STATS_TMP_PATH, STATS_PATH, STATS_BAK_PATH);
 }
 
-// Writes `records` as the whole store via the temp+rename dance.
+// Writes `records` as the whole store via a recoverable temp+rename swap.
 bool writeStoreRecords(const std::vector<ReadingSessionRecord>& records) {
+  if (!recoverStoreBackup(STATS_PATH, STATS_BAK_PATH)) return false;
   HalFile out;
   if (!Storage.openFileForWrite("STATS", STATS_TMP_PATH, out)) {
     LOG_ERR("STATS", "cannot open temp store");
@@ -157,18 +278,15 @@ bool writeStoreRecords(const std::vector<ReadingSessionRecord>& records) {
   for (const auto& rec : records) {
     if (ok && !writeRecord(out, rec)) ok = false;
   }
-  out.close();
+  if (!out.close()) {
+    LOG_ERR("STATS", "cannot close compacted temp store");
+    ok = false;
+  }
   if (!ok) {
     Storage.remove(STATS_TMP_PATH);
     return false;
   }
-  Storage.remove(STATS_PATH);
-  if (!Storage.rename(STATS_TMP_PATH, STATS_PATH)) {
-    LOG_ERR("STATS", "cannot replace store");
-    Storage.remove(STATS_TMP_PATH);
-    return false;
-  }
-  return true;
+  return replaceStoreFile(STATS_TMP_PATH, STATS_PATH, STATS_BAK_PATH);
 }
 
 // Compaction trigger: the store must be past this many records, and merging
@@ -283,6 +401,94 @@ void rolloverCompletedMonths(std::vector<ReadingSessionRecord>& records,
           static_cast<unsigned>(records.size()), static_cast<unsigned>(kept.size()));
   records.swap(kept);
   rollups.swap(updated);
+}
+
+bool readRawRecords(std::vector<ReadingSessionRecord>& recordsOut) {
+  recordsOut.clear();
+  HalFile in;
+  if (!Storage.openFileForRead("STATS", STATS_PATH, in)) return false;
+  uint32_t version = 0;
+  if (readHeader(in, version)) {
+    ReadingSessionRecord rec;
+    while (readRecord(in, rec, version)) recordsOut.push_back(std::move(rec));
+  } else {
+    LOG_ERR("STATS", "unknown store format, ignoring");
+  }
+  in.close();
+  return true;
+}
+
+bool hasRecordsBeforeRawWindow(const std::vector<ReadingSessionRecord>& records, const int64_t nowEpoch,
+                               const int32_t tzOffsetSec) {
+  if (nowEpoch <= 0) return false;
+  const auto [curYear, curMonth] = localYearMonth(nowEpoch, tzOffsetSec);
+  const uint16_t prevYear = curMonth == 1 ? curYear - 1 : curYear;
+  const uint8_t prevMonth = curMonth == 1 ? 12 : curMonth - 1;
+  for (const auto& rec : records) {
+    const auto [y, m] = localYearMonth(rec.startEpoch, tzOffsetSec);
+    if (y < prevYear || (y == prevYear && m < prevMonth)) return true;
+  }
+  return false;
+}
+
+// Home needs only month masks to extend the current streak. Skip every book
+// path instead of allocating the complete multi-year history on each entry.
+bool loadMonthRollupHeaders(std::vector<ReadingStatsMonthRollup>& out) {
+  out.clear();
+  if (!recoverStoreBackup(MONTHLY_PATH, MONTHLY_BAK_PATH)) return false;
+  HalFile in;
+  if (!Storage.openFileForRead("STATS", MONTHLY_PATH, in)) return false;
+  const size_t size = in.size();
+  auto invalid = [&]() {
+    in.close();
+    out.clear();
+    LOG_ERR("STATS", "unknown monthly rollup format, ignoring");
+    return false;
+  };
+
+  uint8_t header[HEADER_BYTES];
+  if (in.read(header, sizeof(header)) != static_cast<int>(sizeof(header)) ||
+      std::memcmp(header, "RSM1", 4) != 0) {
+    return invalid();
+  }
+  const uint32_t version = getU32(header + 4);
+  if (version != MONTHLY_FORMAT_VERSION && version != MONTHLY_FORMAT_VERSION_V1) return invalid();
+  const size_t bookFixed = version == MONTHLY_FORMAT_VERSION_V1 ? MONTHLY_BOOK_FIXED_V1 : MONTHLY_BOOK_FIXED;
+
+  size_t pos = HEADER_BYTES;
+  std::vector<ReadingStatsMonthRollup> parsed;
+  parsed.reserve(24);
+  while (pos < size) {
+    uint8_t fixed[MONTHLY_RECORD_FIXED];
+    if (size - pos < sizeof(fixed) || in.read(fixed, sizeof(fixed)) != static_cast<int>(sizeof(fixed))) {
+      return invalid();
+    }
+    ReadingStatsMonthRollup r;
+    r.year = getU16(fixed);
+    r.month = fixed[2];
+    r.totalSeconds = getU32(fixed + 4);
+    r.sessionCount = getU32(fixed + 8);
+    r.dayMask = getU32(fixed + 12);
+    r.maxStreakDays = getU16(fixed + 16);
+    const uint16_t bookCount = getU16(fixed + 18);
+    pos += sizeof(fixed);
+    if (r.month < 1 || r.month > 12) return invalid();
+
+    for (uint16_t i = 0; i < bookCount; ++i) {
+      uint8_t book[MONTHLY_BOOK_FIXED];
+      if (size - pos < bookFixed || in.read(book, bookFixed) != static_cast<int>(bookFixed)) return invalid();
+      const uint16_t pathLen = getU16(book + bookFixed - 2);
+      pos += bookFixed;
+      if (pathLen == 0 || pathLen > MAX_PATH_BYTES || size - pos < pathLen || !in.seekCur(pathLen)) {
+        return invalid();
+      }
+      pos += pathLen;
+    }
+    parsed.push_back(std::move(r));
+  }
+  in.close();
+  out.swap(parsed);
+  return true;
 }
 
 }  // namespace
@@ -633,6 +839,7 @@ bool readingStatsGrowthPctX10(const uint32_t current, const uint32_t base, int32
 
 bool ReadingStatsStore::loadMonthRollups(std::vector<ReadingStatsMonthRollup>& out) {
   out.clear();
+  if (!recoverStoreBackup(MONTHLY_PATH, MONTHLY_BAK_PATH)) return false;
   HalFile in;
   if (!Storage.openFileForRead("STATS", MONTHLY_PATH, in)) return false;
   const size_t size = in.size();
@@ -646,7 +853,7 @@ bool ReadingStatsStore::loadMonthRollups(std::vector<ReadingStatsMonthRollup>& o
     return false;
   }
   // One-time format upgrade: a v1 file (no per-book finished flags) is
-  // rewritten as v2 on first read so the store never lingers on the old
+  // rewritten as v2 on first full read so the store never lingers on the old
   // version. Parsed data is unchanged (v1 books read as not-finished).
   if (bytes.size() >= HEADER_BYTES && getU32(bytes.data() + 4) == MONTHLY_FORMAT_VERSION_V1) {
     LOG_DBG("STATS", "migrating monthly rollups v1 -> v2");
@@ -662,46 +869,44 @@ bool ReadingStatsStore::storeMonthRollups(const std::vector<ReadingStatsMonthRol
     LOG_ERR("STATS", "cannot open temp monthly store");
     return false;
   }
-  const bool ok = out.write(bytes.data(), bytes.size()) == bytes.size();
-  out.close();
+  bool ok = out.write(bytes.data(), bytes.size()) == bytes.size();
+  if (!out.close()) {
+    LOG_ERR("STATS", "cannot close temp monthly store");
+    ok = false;
+  }
   if (!ok) {
     Storage.remove(MONTHLY_TMP_PATH);
     return false;
   }
-  Storage.remove(MONTHLY_PATH);
-  if (!Storage.rename(MONTHLY_TMP_PATH, MONTHLY_PATH)) {
-    LOG_ERR("STATS", "cannot replace monthly store");
-    Storage.remove(MONTHLY_TMP_PATH);
-    return false;
-  }
-  return true;
+  return replaceStoreFile(MONTHLY_TMP_PATH, MONTHLY_PATH, MONTHLY_BAK_PATH);
 }
 
 bool ReadingStatsStore::addSession(const std::string& bookPath, const int64_t startEpoch, const uint32_t durationSec,
                                    const uint16_t startProgressBp, const uint16_t endProgressBp) {
   if (bookPath.empty() || startEpoch <= 0 || durationSec == 0) return false;
+  if (!recoverStoreBackup(STATS_PATH, STATS_BAK_PATH)) return false;
   const ReadingSessionRecord rec{startEpoch, durationSec, startProgressBp, endProgressBp, bookPath};
 
   // Fast path: append one record at the tail instead of rewriting the store.
   // The HAL has no append helper, but open() passes raw SdFat oflags through
   // and O_APPEND lands every write at EOF regardless of intermediate seeks.
-  // The tail is validated first: a power cut mid-flush can leave a torn
-  // record, and anything appended after it would be unreachable to the reader
-  // (it stops at the first bad record), so a torn tail is truncated before
-  // appending. The scan only reads — cheap and wear-free, unlike a rewrite.
+  // A bounded CRC-checked tail scan locates the last complete v2 record; a
+  // torn suffix is truncated before appending. Unknown data and v1 files use
+  // the recoverable full rewrite below (which also performs the v1 upgrade).
   HalFile out = Storage.open(STATS_PATH, O_RDWR | O_CREAT | O_APPEND);
   if (out) {
     const size_t size = out.size();
-    bool usable;
+    bool usable = false;
     if (size == 0) {
       usable = writeHeader(out);
-    } else if (size >= HEADER_BYTES && out.seekSet(0) && headerLooksValid(out)) {
-      size_t validEnd = HEADER_BYTES;
-      ReadingSessionRecord cur;
-      while (readRecord(out, cur)) validEnd = out.position();
-      usable = validEnd == size || out.truncate(validEnd);
-    } else {
-      usable = false;  // short or foreign file: rebuilt by the rewrite below
+    } else if (size >= HEADER_BYTES && out.seekSet(0)) {
+      uint32_t version = 0;
+      if (readHeader(out, version) && version == FORMAT_VERSION) {
+        size_t validEnd = HEADER_BYTES;
+        usable = findValidTail(out, size, validEnd) && (validEnd == size || out.truncate(validEnd));
+      } else if (version == FORMAT_VERSION_V1) {
+        LOG_DBG("STATS", "migrating raw store v1 -> v2");
+      }
     }
     if (usable) {
       // A successful append must not be rewritten: the record would duplicate.
@@ -714,8 +919,32 @@ bool ReadingStatsStore::addSession(const std::string& bookPath, const int64_t st
 
 bool ReadingStatsStore::updatePath(const std::string& oldPath, const std::string& newPath) {
   if (oldPath.empty() || newPath.empty()) return false;
-  if (!Storage.exists(STATS_PATH)) return true;  // nothing to re-point
-  return rewriteStore(nullptr, oldPath.c_str(), newPath.c_str());
+  if (oldPath == newPath) return true;
+  if (!recoverStoreBackup(STATS_PATH, STATS_BAK_PATH) ||
+      !recoverStoreBackup(MONTHLY_PATH, MONTHLY_BAK_PATH)) {
+    return false;
+  }
+  // Raw first: if the monthly write fails, retrying the same rename can still
+  // find the old path in raw and finish re-pointing both stores.
+  if (Storage.exists(STATS_PATH) && !rewriteStore(nullptr, oldPath.c_str(), newPath.c_str())) return false;
+  if (Storage.exists(MONTHLY_PATH)) {
+    std::vector<ReadingStatsMonthRollup> rollups;
+    if (!loadMonthRollups(rollups)) {
+      LOG_ERR("STATS", "cannot re-point unreadable monthly history");
+      return false;
+    }
+    bool changed = false;
+    for (auto& rollup : rollups) {
+      for (auto& book : rollup.books) {
+        if (book.path == oldPath) {
+          book.path = newPath;
+          changed = true;
+        }
+      }
+    }
+    if (changed && !storeMonthRollups(rollups)) return false;
+  }
+  return true;
 }
 
 bool ReadingStatsStore::loadHistory(const int64_t nowEpoch, const int32_t tzOffsetSec,
@@ -723,17 +952,8 @@ bool ReadingStatsStore::loadHistory(const int64_t nowEpoch, const int32_t tzOffs
                                     std::vector<ReadingStatsMonthRollup>& rollupsOut) {
   recordsOut.clear();
   rollupsOut.clear();
-  HalFile in;
-  const bool haveRaw = Storage.openFileForRead("STATS", STATS_PATH, in);
-  if (haveRaw) {
-    if (headerLooksValid(in)) {
-      ReadingSessionRecord rec;
-      while (readRecord(in, rec)) recordsOut.push_back(std::move(rec));
-    } else {
-      LOG_ERR("STATS", "unknown store format, ignoring");
-    }
-    in.close();
-  }
+  if (!recoverStoreBackup(STATS_PATH, STATS_BAK_PATH)) return false;
+  const bool haveRaw = readRawRecords(recordsOut);
   loadMonthRollups(rollupsOut);  // absent or corrupt reads as empty (already logged)
   if (!haveRaw && rollupsOut.empty()) return false;
   // Fold newly completed months into the rollup store and shrink the raw
@@ -746,7 +966,16 @@ bool ReadingStatsStore::loadSummary(const int64_t nowEpoch, const int32_t tzOffs
   out = ReadingStatsSummary{};
   std::vector<ReadingSessionRecord> records;
   std::vector<ReadingStatsMonthRollup> rollups;
-  if (!loadHistory(nowEpoch, tzOffsetSec, records, rollups)) return false;
+  if (!recoverStoreBackup(STATS_PATH, STATS_BAK_PATH)) return false;
+  const bool haveRaw = readRawRecords(records);
+  if (haveRaw && hasRecordsBeforeRawWindow(records, nowEpoch, tzOffsetSec)) {
+    // Month rollover needs every book to preserve exact yearly aggregates.
+    loadMonthRollups(rollups);
+    rolloverCompletedMonths(records, rollups, nowEpoch, tzOffsetSec);
+  } else {
+    loadMonthRollupHeaders(rollups);  // raw remains authoritative if this is absent or corrupt
+  }
+  if (!haveRaw && rollups.empty()) return false;
   // Bounded store: merge per-(day, book) rows once the file is large and at
   // least a quarter of it would merge away. On success `records` becomes the
   // merged set, so the summary matches the rewritten file (session count
