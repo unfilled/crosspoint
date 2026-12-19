@@ -321,6 +321,11 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // Show footnote/link targets in a popup over the page instead of jumping;
   // targets too large for a popup still fall back to the jump. Default off.
   uint8_t footnotePopup = 0;
+  // Percentile of valid per-session source-byte speeds used for queue ETAs.
+  static constexpr uint8_t READING_SPEED_PERCENTILE_MIN = 10;
+  static constexpr uint8_t READING_SPEED_PERCENTILE_MAX = 90;
+  static constexpr uint8_t READING_SPEED_PERCENTILE_STEP = 5;
+  uint8_t readingSpeedPercentile = 50;
 
   // Reader screen margin settings
   static constexpr uint8_t SCREEN_MARGIN_MIN = 5;

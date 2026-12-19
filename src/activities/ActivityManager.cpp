@@ -23,6 +23,7 @@
 #include "home/CrashActivity.h"
 #include "home/FileBrowserActivity.h"
 #include "home/HomeActivity.h"
+#include "home/ReadingQueueActivity.h"
 #include "home/ReadingStatsActivity.h"
 #include "library/LibraryListActivity.h"
 #include "network/CrossPointWebServerActivity.h"
@@ -133,7 +134,8 @@ void ActivityManager::loop() {
     // (no status bar there to tap). Touch boards only, like the swipe itself.
     bool statusBarTap = false;
     if (mappedInput.hasTouch() && (currentActivity->name == "Home" || currentActivity->name == "FileBrowser" ||
-                                   currentActivity->name == "Settings" || currentActivity->name == "SettingsList" ||
+                                   currentActivity->name == "ReadingQueue" || currentActivity->name == "Settings" ||
+                                   currentActivity->name == "SettingsList" ||
                                    currentActivity->name == "NetworkModeSelection")) {
       int tx = 0;
       int ty = 0;
@@ -317,6 +319,15 @@ void ActivityManager::goToLibrary() {
   replaceActivity(std::move(activity));
 }
 
+void ActivityManager::goToReadingQueue() {
+  auto activity = makeUniqueNoThrow<ReadingQueueActivity>(renderer, mappedInput);
+  if (!activity) {
+    LOG_ERR("ACT", "OOM: reading queue activity");
+    return;
+  }
+  replaceActivity(std::move(activity));
+}
+
 void ActivityManager::goToBrowser() {
   const auto& servers = OPDS_STORE.getServers();
   // Skip the server picker when there's only one server configured
@@ -370,7 +381,7 @@ void ActivityManager::goHome(HomeMenuItem initialMenuItem, bool cleanInitialRefr
     const auto& activityName = currentActivity->name;
     if (activityName == "FileBrowser") {
       initialMenuItem = HomeMenuItem::FILE_BROWSER;
-    } else if (activityName == "Library") {
+    } else if (activityName == "Library" || activityName == "ReadingQueue") {
       initialMenuItem = HomeMenuItem::LIBRARY;
     } else if (activityName == "OpdsBookBrowser" || activityName == "PluginCatalog") {
       initialMenuItem = HomeMenuItem::OPDS_BROWSER;

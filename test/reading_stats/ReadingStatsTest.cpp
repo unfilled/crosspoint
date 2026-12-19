@@ -287,6 +287,27 @@ TEST_F(StoreTest, AddSessionsRoundTripsThroughTheFile) {
   EXPECT_EQ(s.distinctBooks, 2u);
 }
 
+TEST_F(StoreTest, LoadRawSessionsDoesNotRequireMonthlyHistory) {
+  auto& store = ReadingStatsStore::getInstance();
+  ASSERT_TRUE(store.addSession("/a.epub", NOW - 60, 120, 0, 100));
+  ASSERT_TRUE(store.addSession("/b.epub", NOW - 30, 60, 100, 200));
+  fake::add("/.crosspoint/reading_stats_monthly.bin", "invalid monthly data");
+
+  std::vector<ReadingSessionRecord> records;
+  ASSERT_TRUE(store.loadRawSessions(records));
+  ASSERT_EQ(records.size(), 2u);
+  EXPECT_EQ(records[0].bookPath, "/a.epub");
+  EXPECT_EQ(records[1].bookPath, "/b.epub");
+  const auto& monthlyBytes = fake::files["/.crosspoint/reading_stats_monthly.bin"]->bytes;
+  EXPECT_EQ(std::string(monthlyBytes.begin(), monthlyBytes.end()), "invalid monthly data");
+}
+
+TEST_F(StoreTest, LoadRawSessionsClearsOutputWhenStoreIsAbsent) {
+  std::vector<ReadingSessionRecord> records{rec("/stale.epub", NOW, 60)};
+  EXPECT_FALSE(ReadingStatsStore::getInstance().loadRawSessions(records));
+  EXPECT_TRUE(records.empty());
+}
+
 TEST_F(StoreTest, UpdatePathRepointsExistingRecords) {
   auto& store = ReadingStatsStore::getInstance();
   ASSERT_TRUE(store.addSession("/old.epub", NOW - 60, 120, 0, 100));

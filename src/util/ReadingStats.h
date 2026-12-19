@@ -221,6 +221,9 @@ class ReadingStatsStore {
   // replacement, for both monthly and raw stores.
   bool loadMonthRollups(std::vector<ReadingStatsMonthRollup>& out);
   bool storeMonthRollups(const std::vector<ReadingStatsMonthRollup>& rollups);
+  // Reads only raw sessions, without loading monthly history or running a
+  // rollover. Callers select the time window they need.
+  bool loadRawSessions(std::vector<ReadingSessionRecord>& recordsOut);
   // Raw records + monthly rollups for the history screens, after running the
   // completed-month rollover (so the raw window invariant holds). False when
   // neither store exists.

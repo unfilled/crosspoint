@@ -947,6 +947,12 @@ bool ReadingStatsStore::updatePath(const std::string& oldPath, const std::string
   return true;
 }
 
+bool ReadingStatsStore::loadRawSessions(std::vector<ReadingSessionRecord>& recordsOut) {
+  recordsOut.clear();
+  if (!recoverStoreBackup(STATS_PATH, STATS_BAK_PATH)) return false;
+  return readRawRecords(recordsOut);
+}
+
 bool ReadingStatsStore::loadHistory(const int64_t nowEpoch, const int32_t tzOffsetSec,
                                     std::vector<ReadingSessionRecord>& recordsOut,
                                     std::vector<ReadingStatsMonthRollup>& rollupsOut) {

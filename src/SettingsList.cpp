@@ -117,6 +117,11 @@ void forEachBaseSetting(SettingVisitor visit, void* context) {
   emit(SettingInfo::Toggle(StrId::STR_FOOTNOTES_POPUP, &CrossPointSettings::footnotePopup, "footnotePopup",
                            StrId::STR_CAT_READER)
            .withTextSettings());
+  emit(SettingInfo::Value(StrId::STR_QUEUE_SPEED_PERCENTILE, &CrossPointSettings::readingSpeedPercentile,
+                          {CrossPointSettings::READING_SPEED_PERCENTILE_MIN,
+                           CrossPointSettings::READING_SPEED_PERCENTILE_MAX,
+                           CrossPointSettings::READING_SPEED_PERCENTILE_STEP},
+                          "readingSpeedPercentile", StrId::STR_CAT_READER));
   emit(SettingInfo::Enum(
       StrId::STR_ORIENTATION, &CrossPointSettings::orientation,
       {StrId::STR_PORTRAIT, StrId::STR_LANDSCAPE_CW, StrId::STR_ORIENTATION_INVERTED, StrId::STR_LANDSCAPE_CCW},

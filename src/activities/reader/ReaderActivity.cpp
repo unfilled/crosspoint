@@ -17,6 +17,7 @@
 #include "EpubReaderActivity.h"
 #include "ReaderUtils.h"
 #include "RecentBooksStore.h"
+#include "ReadingQueueStore.h"
 #include "SdCardFontSystem.h"
 #include "XtcReaderActivity.h"
 #include "util/PluginEvents.h"
@@ -238,7 +239,19 @@ bool ReaderActivity::handleEndOfBookPageTurn(const bool prevTriggered, const boo
   return true;
 }
 
+void ReaderActivity::updateReadingQueueCompletion() {
+  if (isAtEndOfBook()) {
+    if (!queueCompletionHandled) {
+      READING_QUEUE.removeByPath(bookPath);
+      queueCompletionHandled = true;
+    }
+  } else {
+    queueCompletionHandled = false;
+  }
+}
+
 void ReaderActivity::loop() {
+  updateReadingQueueCompletion();
   rememberBookOnceRendered();
   clearEndOfBookOptionsIfNeeded();
   if (handleEndOfBookMenu()) return;

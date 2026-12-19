@@ -7,6 +7,7 @@
 #include <Xtc.h>
 
 #include "ClippingStore.h"
+#include "ReadingQueueStore.h"
 
 bool isBookCacheDirectoryName(const char* name) {
   if (!name) {
@@ -49,6 +50,7 @@ void clearBookCache(const std::string& path) {
 
 bool removeBookFile(const std::string& path) {
   if (!Storage.remove(path.c_str())) return false;
+  READING_QUEUE.removeByPath(path);
   clearBookCache(path);
   return ClippingStore::deleteForFilePath(path, "epub");
 }

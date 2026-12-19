@@ -5,6 +5,7 @@
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Memory.h>
+#include <TrustedTime.h>
 #include <Utf8.h>
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include "CrossPointState.h"
 #include "MappedInputManager.h"
 #include "RecentBooksStore.h"
+#include "ReadingQueueStore.h"
 #include "activities/util/ConfirmationActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UITheme.h"
@@ -441,20 +443,47 @@ void FileBrowserActivity::showEntryActions() {
     return;
   }
 
-  const bool isDirectory = files[nav.selected].name.back() == '/';
+  const std::string& entry = files[nav.selected].name;
+  const bool isDirectory = entry.back() == '/';
+  const bool canQueue = FsHelpers::hasReflowableBookExtension(entry) || FsHelpers::hasXtcExtension(entry);
+  static constexpr StrId BOOK_OPTIONS[] = {StrId::STR_ADD_TO_QUEUE, StrId::STR_OPEN, StrId::STR_DELETE,
+                                           StrId::STR_RENAME};
   static constexpr StrId FILE_OPTIONS[] = {StrId::STR_OPEN, StrId::STR_DELETE, StrId::STR_RENAME};
   static constexpr StrId DIRECTORY_OPTIONS[] = {StrId::STR_OPEN, StrId::STR_DELETE};
-  optionPopup.show(StrId::STR_FILENAME, isDirectory ? DIRECTORY_OPTIONS : FILE_OPTIONS, isDirectory ? 2 : 3, 0,
-                   [this](const int index) {
-                     if (index == 0) {
-                       activateSelected();
-                     } else if (index == 1) {
-                       deleteSelected();
-                     } else if (index == 2) {
-                       startRename();
-                     }
-                   });
+  const StrId* options = isDirectory ? DIRECTORY_OPTIONS : (canQueue ? BOOK_OPTIONS : FILE_OPTIONS);
+  const int optionCount = isDirectory ? 2 : (canQueue ? 4 : 3);
+  optionPopup.show(StrId::STR_FILENAME, options, optionCount, 0, [this, canQueue](const int index) {
+    if (canQueue && index == 0) {
+      addSelectedToQueue();
+    } else if (index == (canQueue ? 1 : 0)) {
+      activateSelected();
+    } else if (index == (canQueue ? 2 : 1)) {
+      deleteSelected();
+    } else if (index == (canQueue ? 3 : 2)) {
+      startRename();
+    }
+  });
   requestUpdate();
+}
+
+void FileBrowserActivity::addSelectedToQueue() {
+  if (mode != Mode::Books || files.empty() || nav.selected < 0 || nav.selected >= listCount()) return;
+
+  std::string fullPath = basepath;
+  if (fullPath.back() != '/') fullPath += '/';
+  fullPath += files[nav.selected].name;
+  if (READING_QUEUE.contains(fullPath)) return;
+  if (READING_QUEUE.isFull()) {
+    GUI.drawPopup(renderer, tr(STR_QUEUE_FULL));
+    delay(700);
+    requestUpdate();
+    return;
+  }
+  if (READING_QUEUE.addBook(fullPath, trustedtime::trustedNow())) {
+    GUI.drawPopup(renderer, tr(STR_ADDED_TO_QUEUE));
+    delay(700);
+    requestUpdate();
+  }
 }
 
 void FileBrowserActivity::deleteSelected() {
@@ -561,6 +590,7 @@ void FileBrowserActivity::renameSelectedFile(const std::string& oldPath, const s
 
   RECENT_BOOKS.updatePath(oldPath, newPath, oldCachePath, newCachePath);
   READING_STATS_STORE.updatePath(oldPath, newPath);
+  READING_QUEUE.updatePath(oldPath, newPath);
   if (APP_STATE.openEpubPath == oldPath) {
     APP_STATE.openEpubPath = newPath;
     if (!APP_STATE.saveToFile()) LOG_ERR("FileBrowser", "Failed to save renamed open-book path");

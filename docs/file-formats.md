@@ -1,8 +1,20 @@
 # File Formats
 
-These formats describe the SD-card cache files under `/.crosspoint/epub_<hash>/`.
-All POD fields are written in the ESP32 little-endian representation used by
-`Serialization.h`; strings are length-prefixed UTF-8.
+These formats describe CrossPoint's SD-card cache and state files. Binary
+cache files live under `/.crosspoint/epub_<hash>/`. All POD fields are written
+in the ESP32 little-endian representation used by `Serialization.h`; strings
+in those binary formats are length-prefixed UTF-8.
+
+## Reading queue (`/.crosspoint/reading_queue.json`)
+
+Version 1 stores a `version` field and a `books` array. Each array element has
+a string `path` and an integer `addedAt` timestamp. Array order is the queue
+order: adding a book appends it, while manual moves change only the array
+order and leave `addedAt` unchanged. The queue holds at most 50 unique paths.
+
+Renaming a book updates its path; deleting a book or reaching its end removes
+it. Missing files are pruned when the queue opens. This file is independent of
+the library index and reading-statistics stores.
 
 ## `progress.bin`
 
