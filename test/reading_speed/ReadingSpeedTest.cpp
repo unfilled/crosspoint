@@ -65,4 +65,20 @@ TEST(ReadingSpeed, RemainingTimeIsUnavailableWithoutSizeOrSpeed) {
   EXPECT_EQ(seconds, 0U);
 }
 
+TEST(ReadingSpeed, EtaFormatsHoursAndSubHourRemainder) {
+  std::string eta;
+  ASSERT_TRUE(formatReadingSpeedEta(2880000, 50, 100000, eta));
+  EXPECT_EQ(eta, "~4 h");
+  ASSERT_TRUE(formatReadingSpeedEta(359900, 0, 100000, eta));
+  EXPECT_EQ(eta, "<1 h");
+}
+
+TEST(ReadingSpeed, EtaIsUnavailableWhenFinishedOrWithoutEstimate) {
+  std::string eta = "stale";
+  EXPECT_FALSE(formatReadingSpeedEta(1000000, 100, 100000, eta));
+  EXPECT_TRUE(eta.empty());
+  EXPECT_FALSE(formatReadingSpeedEta(1000000, 50, 0, eta));
+  EXPECT_TRUE(eta.empty());
+}
+
 }  // namespace

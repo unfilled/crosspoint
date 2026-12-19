@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <vector>
 
 #include "CrossPointSettings.h"
@@ -30,6 +31,9 @@
 #include "RecentBooksStore.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/BookProgress.h"
+#include "util/ReadingSpeed.h"
+#include "util/ReadingSpeedCache.h"
 
 int HomeActivity::getMenuItemCount() const {
   int count = 5;  // File Browser, Library, File transfer, Reading stats, Settings
@@ -336,19 +340,27 @@ void HomeActivity::refreshDashboardStats() {
           static_cast<int>(homeStatsDay));
   homeStats = READING_STATS_STORE.loadSummary(now, tz, homeStats) ? homeStats : ReadingStatsSummary{};
   coverGridUi->setStatsSummary(&homeStats);
-  // Hero card meta line: the current book's reading time in the raw stats
-  // window ("H:MM"). No extra I/O — the summary is already in memory for the
-  // dashboard cards; a missing book just hides the line.
+  // Hero card meta line: time already read plus the cached-speed ETA. The
+  // summary is already in memory; only the current source size is extra I/O.
   {
     std::string timeText;
     if (hasContinueReading && !recentBooks.empty()) {
       const std::string& currentPath = recentBooks.front().path;
       for (const auto& book : homeStats.books) {
         if (book.path == currentPath) {
-          char buf[16];
-          snprintf(buf, sizeof(buf), "%u:%02u", static_cast<unsigned>(book.seconds / 3600),
+          char buf[32];
+          snprintf(buf, sizeof(buf), "%u:%02u read", static_cast<unsigned>(book.seconds / 3600),
                    static_cast<unsigned>((book.seconds % 3600) / 60));
           timeText = buf;
+          std::map<std::string, uint64_t> fileSizes;
+          const uint64_t speedMilliBps = cachedOrCalculatedReadingSpeed(fileSizes);
+          std::string eta;
+          if (formatReadingSpeedEta(readingSpeedSourceFileSize(currentPath, fileSizes), loadBookProgress(currentPath),
+                                    speedMilliBps, eta)) {
+            timeText += " \xC2\xB7 ";
+            timeText += eta;
+            timeText += " left";
+          }
           break;
         }
       }

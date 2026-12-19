@@ -326,6 +326,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   static constexpr uint8_t READING_SPEED_PERCENTILE_MAX = 90;
   static constexpr uint8_t READING_SPEED_PERCENTILE_STEP = 5;
   uint8_t readingSpeedPercentile = 50;
+  // Derived cache, refreshed on the stats screen. A zero percentile means not
+  // calculated yet; a cached zero speed means too few valid samples.
+  uint64_t readingSpeedCacheMilliBps = 0;
+  uint8_t readingSpeedCachePercentile = 0;
 
   // Reader screen margin settings
   static constexpr uint8_t SCREEN_MARGIN_MIN = 5;

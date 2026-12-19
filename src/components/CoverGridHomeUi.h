@@ -34,8 +34,8 @@ class CoverGridHomeUi final : public UiAppHost {
   // stats load). Falls back to the translated "Today" string when unset
   // (untrusted clock).
   void setTodayLabel(const char* text);
-  // Hero card meta line: the current book's reading time within the raw stats
-  // window (current + previous month), formatted "H:MM"; empty hides the line.
+  // Hero card meta line: reading time within the two-month stats window and,
+  // when available, the cached-speed ETA; empty hides the line.
   void setCurrentBookTime(const char* text);
   // Dashboard cover badges: percent per grid cover, refreshed per home entry
   // (progress changes while reading).
@@ -81,7 +81,7 @@ class CoverGridHomeUi final : public UiAppHost {
   bool hasContinueReading = false;
   char progressText[12]{};
   char todayLabelText[16]{};  // DD.MM.YYYY of the loaded summary's local day
-  char currentBookTimeText[16]{};  // hero card meta line: current book's "H:MM"
+  char currentBookTimeText[48]{};  // hero card meta line: "H:MM read · ~N h left"
   bool dashboardLayout = false;
   freeink::ui::Rect dashCardsRect{};  // dashboard cards band; tap opens stats
   const ReadingStatsSummary* stats = nullptr;

@@ -3,73 +3,27 @@
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <I18n.h>
-#include <TrustedTime.h>
 
 #include <algorithm>
-#include <cstdio>
 #include <map>
 
 #include "activities/ActivityManager.h"
-#include "CrossPointSettings.h"
 #include "ReadingQueueStore.h"
 #include "StatsBookTitles.h"
 #include "components/UITheme.h"
 #include "components/icons/listIcons.h"
 #include "util/BookProgress.h"
 #include "util/ReadingSpeed.h"
-#include "util/ReadingStats.h"
+#include "util/ReadingSpeedCache.h"
 
 namespace fui = freeink::ui;
 
 namespace {
 constexpr unsigned long ACTION_HOLD_MS = 700;
 
-uint64_t sourceFileSize(const std::string& path, std::map<std::string, uint64_t>& cache) {
-  auto [it, inserted] = cache.emplace(path, 0);
-  if (!inserted) return it->second;
-  HalFile file;
-  if (Storage.openFileForRead("QUEUE", path.c_str(), file)) {
-    it->second = file.fileSize();
-    file.close();
-  }
-  return it->second;
-}
-
-uint64_t loadReadingSpeed(std::map<std::string, uint64_t>& fileSizes) {
-  const int64_t now = trustedtime::trustedNow();
-  if (now <= 0) return 0;
-  const int32_t tz = readingStatsTzOffsetSec(now);
-  std::vector<ReadingSessionRecord> records;
-  if (!READING_STATS_STORE.loadRawSessions(records)) return 0;
-
-  const auto currentMonth = readingStatsLocalYearMonth(now, tz);
-  const auto previousMonth = currentMonth.second == 1
-                                 ? std::make_pair(static_cast<uint16_t>(currentMonth.first - 1), static_cast<uint8_t>(12))
-                                 : std::make_pair(currentMonth.first, static_cast<uint8_t>(currentMonth.second - 1));
-  std::vector<ReadingSpeedSample> samples;
-  samples.reserve(records.size());
-  for (const auto& record : records) {
-    const auto month = readingStatsLocalYearMonth(record.startEpoch, tz);
-    if (month != currentMonth && month != previousMonth) continue;
-    ReadingSpeedSample sample;
-    if (makeReadingSpeedSample(sourceFileSize(record.bookPath, fileSizes), record.durationSec, record.startProgressBp,
-                               record.endProgressBp, sample)) {
-      samples.push_back(sample);
-    }
-  }
-  return readingSpeedPercentileMilliBps(samples, SETTINGS.readingSpeedPercentile);
-}
-
 std::string formatEta(const uint64_t fileSize, const std::string& path, const uint64_t speedMilliBps) {
-  if (fileSize == 0 || speedMilliBps == 0) return "\xE2\x80\x94";
-  uint64_t seconds = 0;
-  if (!readingSpeedRemainingSeconds(fileSize, loadBookProgress(path), speedMilliBps, seconds)) {
-    return "\xE2\x80\x94";
-  }
-  if (seconds < 3600) return "<1 h";
-  char buffer[24];
-  snprintf(buffer, sizeof(buffer), "~%llu h", static_cast<unsigned long long>((seconds + 1800) / 3600));
-  return buffer;
+  std::string eta;
+  return formatReadingSpeedEta(fileSize, loadBookProgress(path), speedMilliBps, eta) ? eta : "\xE2\x80\x94";
 }
 }  // namespace
 
@@ -85,7 +39,7 @@ void ReadingQueueActivity::onEnter() {
   // Source sizes are shared by the history pass and the queue ETA pass, so a
   // book is opened at most once for metadata during this screen's setup.
   std::map<std::string, uint64_t> fileSizes;
-  const uint64_t speedMilliBps = loadReadingSpeed(fileSizes);
+  const uint64_t speedMilliBps = cachedOrCalculatedReadingSpeed(fileSizes);
 
   std::vector<std::string> paths;
   paths.reserve(entries.size());
@@ -95,7 +49,8 @@ void ReadingQueueActivity::onEnter() {
   rows.reserve(entries.size());
   for (size_t i = 0; i < entries.size(); ++i) {
     rows.push_back(
-        {std::move(titles[i]), formatEta(sourceFileSize(entries[i].path, fileSizes), entries[i].path, speedMilliBps)});
+        {std::move(titles[i]),
+         formatEta(readingSpeedSourceFileSize(entries[i].path, fileSizes), entries[i].path, speedMilliBps)});
   }
   requestUpdate();
 }

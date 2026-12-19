@@ -1,6 +1,7 @@
 #include "ReadingSpeed.h"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace {
 constexpr uint32_t MIN_SAMPLE_SECONDS = 60;
@@ -45,5 +46,21 @@ bool readingSpeedRemainingSeconds(const uint64_t fileSizeBytes, const int progre
   const uint64_t remainingBytes = fileSizeBytes * (100 - clampedProgress) / 100;
   const uint64_t scaledBytes = remainingBytes * 1000;
   secondsOut = scaledBytes / speedMilliBps + (scaledBytes % speedMilliBps != 0 ? 1 : 0);
+  return true;
+}
+
+bool formatReadingSpeedEta(const uint64_t fileSizeBytes, const int progressPercent, const uint64_t speedMilliBps,
+                           std::string& out) {
+  out.clear();
+  if (progressPercent >= 100) return false;
+  uint64_t seconds = 0;
+  if (!readingSpeedRemainingSeconds(fileSizeBytes, progressPercent, speedMilliBps, seconds)) return false;
+  if (seconds < 3600) {
+    out = "<1 h";
+    return true;
+  }
+  char buffer[24];
+  snprintf(buffer, sizeof(buffer), "~%llu h", static_cast<unsigned long long>((seconds + 1800) / 3600));
+  out = buffer;
   return true;
 }

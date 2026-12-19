@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <ctime>
+#include <map>
 #include <memory>
 
 #include "ReadingBookListActivity.h"
@@ -15,6 +16,7 @@
 #include "components/UITheme.h"
 #include "components/icons/customListIcons.h"
 #include "components/icons/listIcons.h"
+#include "util/ReadingSpeedCache.h"
 #include "util/ReadingStats.h"
 
 namespace fui = freeink::ui;
@@ -56,6 +58,8 @@ void ReadingStatsActivity::onEnter() {
   const int64_t now = trustedtime::trustedNow();
   ReadingStatsSummary summary;
   const bool hasHistory = READING_STATS_STORE.loadSummary(now, tzOffsetSec(now), summary);
+  std::map<std::string, uint64_t> fileSizes;
+  refreshReadingSpeedCache(fileSizes);
   if (hasHistory) {
     // Older months remain reachable even when the two-month window is empty.
     rows.push_back({tr(STR_STATS_HISTORY_LINK), ">", {}, ROW_HISTORY});
