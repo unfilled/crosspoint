@@ -81,14 +81,10 @@ void HomeActivity::fillCoverGridFromLibrary() {
   auto& index = reader->index;
   auto& record = reader->record;
   if (!index.open(library::libraryIndexPath())) {
-    index.close();
-    GUI.drawPopup(renderer, tr(STR_LIBRARY_REBUILDING));
-    library::BuildStats stats;
-    if (!library::buildLibraryIndex("/", stats, SETTINGS.libraryUseMetadata != 0) ||
-        !index.open(library::libraryIndexPath())) {
-      LOG_ERR("HOME", "Cannot populate cover grid from library");
-      return;
-    }
+    // Library owns index rebuilds. Home keeps recents (or empty slots) rather
+    // than blocking the UI on a full SD scan after an upload or index failure.
+    LOG_DBG("HOME", "Library index unavailable; keeping recent books only");
+    return;
   }
   for (uint16_t row = 0; row < index.bookCount() && recentBooks.size() < CoverGridHomeUi::MAX_BOOKS; ++row) {
     RecentBook book;
@@ -211,7 +207,6 @@ bool HomeActivity::loadRecentCovers(int coverHeight) {
   PERF_TRACE_SCOPE("home.load_covers");
   recentsLoading = true;
   bool showingLoading = false;
-  bool repaintNeeded = false;
   Rect popupRect;
 
   int progress = 0;
@@ -220,9 +215,7 @@ bool HomeActivity::loadRecentCovers(int coverHeight) {
     // would rescale the dithered thumb at draw time and alias badly.
     const int thumbHeight = coverGridUi ? coverGridUi->thumbHeightFor() : coverHeight;
     if (coverGridUi) {
-      const std::string previousCoverPath = book.coverBmpPath;
       loadGridCover(book, thumbHeight, showingLoading, popupRect);
-      repaintNeeded = repaintNeeded || previousCoverPath != book.coverBmpPath;
       ++progress;
       if (showingLoading) GUI.fillPopupProgress(renderer, popupRect, progress * 100 / recentBooks.size());
       continue;
@@ -287,7 +280,9 @@ bool HomeActivity::loadRecentCovers(int coverHeight) {
 
   recentsLoaded = true;
   recentsLoading = false;
-  return repaintNeeded || showingLoading;
+  // A path-only change still paints the same placeholder and needs no refresh.
+  // Generation always shows Loading, whose repaint also removes the popup.
+  return showingLoading;
 }
 
 void HomeActivity::onEnter() {
@@ -619,33 +614,33 @@ void HomeActivity::render(RenderLock&&) {
 
   renderer.clearScreen();
   if (coverGridUi) {
-    coverGridUi->setSelection(selectorIndex);
-    UITheme::getInstance().drawCoverGridHome(*coverGridUi);
-    // Front Left/Right walk the tabs, so their hints read Left/Right; the
-    // side page buttons (unhinted) walk the covers.
-    const auto labels = mappedInput.mapLabels(hasContinueReading ? tr(STR_RESUME) : "", tr(STR_SELECT),
-                                              tr(STR_DIR_LEFT), tr(STR_DIR_RIGHT));
-    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+    const auto drawHome = [&] {
+      coverGridUi->setSelection(selectorIndex);
+      UITheme::getInstance().drawCoverGridHome(*coverGridUi);
+      // Front Left/Right walk the tabs, so their hints read Left/Right; the
+      // side page buttons (unhinted) walk the covers.
+      const auto labels = mappedInput.mapLabels(hasContinueReading ? tr(STR_RESUME) : "", tr(STR_SELECT),
+                                                tr(STR_DIR_LEFT), tr(STR_DIR_RIGHT));
+      GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+    };
+    drawHome();
+    // noteThumbHeight() has already resolved paths for a new slot size during
+    // the draw above, and cached covers are already painted in the framebuffer.
+    const bool coverSpecChanged = coverGridUi->takeThumbHeightChanged();
+    if (coverSpecChanged) recentsLoaded = false;
+    // Show that frame immediately. Cover maintenance happens afterwards so the
+    // usual cached-cover entry stays responsive and needs only one refresh.
     renderer.displayBuffer(cleanInitialRefresh && !firstRenderDone ? HalDisplay::HALF_REFRESH
                                                                    : HalDisplay::FAST_REFRESH);
-    // Slot heights are recorded during the draw above; a change (first layout
-    // pass, orientation switch) means the paths must point at those sizes and
-    // any missing thumbs must be generated. Refreshing the paths right away
-    // lets the next pass draw already-cached thumbs before generation runs.
-    const bool coverSpecChanged = coverGridUi->takeThumbHeightChanged();
-    if (coverSpecChanged) {
-      coverGridUi->refreshCoverPaths();
-      recentsLoaded = false;
-    }
-    if (!firstRenderDone) {
-      firstRenderDone = true;
-      requestUpdate();
-    } else if (!recentsLoaded && !recentsLoading) {
+    firstRenderDone = true;
+    if (!recentsLoaded && !recentsLoading) {
       const bool repaintNeeded = loadRecentCovers(CoverGridHomeUi::THUMB_HEIGHT);
-      coverGridUi->refreshCoverPaths();
-      // Cached covers were already painted above; only changed pixels or a
-      // transient Loading popup justify another physical refresh.
-      if (repaintNeeded) requestUpdate();
+      // Cover generation (and clearing its Loading popup) justifies a second
+      // physical refresh; unchanged art and placeholders need no extra draw.
+      if (repaintNeeded) {
+        coverGridUi->refreshCoverPaths();
+        requestUpdate();
+      }
     }
     return;
   }
